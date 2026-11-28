@@ -7,7 +7,11 @@ import time
 class ArmyCare:
     def __init__(self, game, transformation_tables):
         self.game = game
-        self.injured = game.profile.setdefault("injured", {})
+        # 4.7.1 enumerates the unit names here to decide who can enter a
+        # hospital. Older saves kept a zero after the last patient was admitted.
+        self.injured = game.profile["injured"] = {
+            kind: count for kind, count in game.profile.get("injured", {}).items() if count > 0
+        }
         self.hospitals = game.profile.setdefault("hospitals", {})
         self.garrisons = game.profile.setdefault("garrisons", {})
         self.tables = transformation_tables
@@ -64,6 +68,13 @@ class ArmyCare:
         view=self.hospitals.get(key,{})
         return bool(self.transformations.get(key) or any(view.get(k) for k in ("activeHeal","queuedHeals","toCollect")))
 
+    def admit_patient(self, kind):
+        remaining = self.injured[kind] - 1
+        if remaining:
+            self.injured[kind] = remaining
+        else:
+            del self.injured[kind]
+
     def transform(self, cmd, data, stamp):
         key = str(data.get("entity", ""))
         building = self.game.entities.get(key, {})
@@ -85,7 +96,7 @@ class ArmyCare:
             if not table or not self.game.spend(cost, data.get("costReduction")):
                 return {"error":"Insufficient resources"}
             choice = random.choices(table, weights=[r["weight"] for r in table])[0]["unitType"]
-            self.injured[kind] -= 1
+            self.admit_patient(kind)
             self.transformations[key] = {"from":kind, "to":choice, "startedAt":stamp,
                                           "collectAt":stamp+max(0,int(cost.get("time",cfg["cost"]["time"])))}
         elif not job:
@@ -196,7 +207,7 @@ class ArmyCare:
         if paid is None:
             return False
         self.game.wallet(paid, -1)
-        self.injured[kind]-=1
+        self.admit_patient(kind)
         duration = int(total.get("time", info.get("healTime",0)*10*modifiers.get("time",100)))
         if view.get("activeHeal"):
             view["queuedHeals"].append({"queued":kind,"healTimeMs":duration,"paid":paid})

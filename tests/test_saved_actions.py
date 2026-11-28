@@ -242,7 +242,7 @@ class SavedActionsTests(unittest.TestCase):
             self.assertTrue(p.mutate("startHealing",action))
             self.assertEqual(p.care.hospitals[key]["activeHeal"]["healing"], kind)
             self.assertEqual(stock["money"], 0)
-            self.assertEqual(p.care.injured[kind], 0)
+            self.assertNotIn(kind, p.care.injured)
         p.care.update(10**15)
         self.game.save()
         self.restart()

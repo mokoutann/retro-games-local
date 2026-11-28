@@ -81,6 +81,7 @@ class CareReconnectTests(unittest.TestCase):
             return self.send(cmd,req,entity=int(self.key),**fields)
         self.assertEqual(send("startHealing",30,unitName=kind,currentTime=stamp,
                          cost={"totalCost":{"time":12960000,"money":1300,"resources":{"iron":130}}})["status"],"success")
+        self.assertNotIn(kind, self.send("getHealView", 35)["injuredUnits"])
         with patch("progression.now_ms",return_value=stamp+3335):
             self.assertEqual(send("hurryHealing",31,currency=4)["status"],"success")
         self.reopen()
@@ -88,8 +89,40 @@ class CareReconnectTests(unittest.TestCase):
         for attempt in range(2):
             self.assertEqual(send("collectHealedUnits",33,currentTime=stamp+2444)["status"],"success")
             self.assertEqual(self.send("getArmyView",34)["units"][kind],{"available":1,"total":1})
-            self.assertEqual(self.progress.care.injured.get(kind,0),0)
+            self.assertNotIn(kind,self.send("getHealView",35)["injuredUnits"])
             self.assertEqual(self.game.profile["nanopods"],before-4)
+            self.reopen()
+
+    def test_legacy_healed_unit_is_absent_from_hospital_even_after_repeat_clicks(self):
+        kind = "s_trooper_gatlingGrenadier"
+        self.progress.care.injured[kind] = 0
+        self.progress.units[kind] = 1
+        self.game.save()
+        self.reopen()
+        for req in (100, 110):
+            self.assertEqual(self.send("getHealView",req)["injuredUnits"],{"s_trooper":5})
+            self.assertNotIn(kind, self.game.profile["injured"])
+            before = deepcopy(self.progress.player["resources"]), self.game.profile["nanopods"]
+            params = dict(entity=int(self.key), unitName=kind,
+                          cost={"totalCost":{"money":800,"resources":{"iron":80},"time":12960000}},
+                          costReduction={"costReduction":{"iron":40}})
+            self.assertFalse(self.send("startHealing",req+1,**params)["success"])
+            self.assertFalse(self.send("hurryHealing",req+2,entity=int(self.key),currency=4)["success"])
+            self.send("collectHealedUnits",req+3,entity=int(self.key),currentTime=server.now_ms())
+            self.assertEqual(self.send("getArmyView",req+4)["units"][kind],{"available":1,"total":1})
+            self.assertEqual((self.progress.player["resources"],self.game.profile["nanopods"]),before)
+            self.reopen()
+
+    def test_last_transformation_patient_disappears_from_both_ward_lists(self):
+        self.progress.care.injured["s_trooper"] = 1
+        key = "83002"
+        self.progress.entities[key] = {"type":"comp_mil_hospital_zombies","c":{}}
+        self.progress.wallet({"resources":{"currency_black":12}})
+        self.assertEqual(self.send("getTransformationView",200,entity=int(key))["applicableInjuries"],{"s_trooper":1})
+        self.assertEqual(self.send("startTransformation",201,entity=int(key),unitName="s_trooper")["status"],"success")
+        for _ in range(2):
+            self.assertEqual(self.send("getHealView",202)["injuredUnits"],{})
+            self.assertEqual(self.send("getTransformationView",203,entity=int(key))["applicableInjuries"],{})
             self.reopen()
 
     def test_delayed_heal_collection_leaves_next_patient_until_clicked(self):
