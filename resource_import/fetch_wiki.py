@@ -12,6 +12,26 @@ from urllib.request import Request, urlopen
 from formations import wiki_digest
 
 
+def matching_png(data, row):
+    if sha256(data).hexdigest()==row["sha256"]:
+        return data
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None
+    # Some mirrors retain Adobe XMP. Keep the original IDAT stream and accept
+    # the result only when the entire file matches the known legacy image.
+    pos=8
+    stripped=bytearray(data[:8])
+    while pos+12<=len(data):
+        end=pos+12+int.from_bytes(data[pos:pos+4],"big")
+        if end>len(data):
+            return None
+        if not (data[pos+4:pos+8]==b"iTXt" and data[pos+8:end-4].startswith(b"XML:com.adobe.xmp\0")):
+            stripped.extend(data[pos:end])
+        pos=end
+    if sha256(stripped).hexdigest()==row["sha256"]:
+        return bytes(stripped)
+
+
 def fetch_images(root, files):
     dest=root/"资源来源"/"Wiki图片"
     dest.mkdir(parents=True,exist_ok=True)
@@ -24,12 +44,17 @@ def fetch_images(root, files):
         path=dest/Path(key).name
         if path.is_file() and sha256(path.read_bytes()).hexdigest()==row["sha256"]:
             continue
-        for url in urls.get(path.name,[]):
+        mirrors=list(urls.get(path.name,[]))
+        if mirrors and not any("static.wikitide.net/" in url for url in mirrors):
+            match=re.search(r"/images/([0-9a-f]/[0-9a-f]{2}/[^/?]+)",mirrors[0])
+            if match:
+                mirrors.append("https://static.wikitide.net/battlenationswiki/"+match[1])
+        for url in mirrors:
             try:
                 req=Request(url,headers={"User-Agent":"BattleNationsLocalImporter/1.0"})
                 with urlopen(req,timeout=12) as response:
-                    data=response.read(row["size"]+1)
-                if len(data)==row["size"] and sha256(data).hexdigest()==row["sha256"]:
+                    data=matching_png(response.read(row["size"]+131072),row)
+                if data is not None:
                     path.write_bytes(data)
                     break
             except (OSError,ValueError):
