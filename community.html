@@ -1,0 +1,10 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>玩家大厅 · Battle Nations</title><link rel="stylesheet" href="/realm.css">
+<header><div><b>BATTLE NATIONS</b><button class="alt" id="logout" hidden>退出账号</button></div></header><main><h1>玩家大厅</h1>
+<section id="loginBox"><form id="login"><label>指挥官名称<input name="name" maxlength="30" autocomplete="username" required></label><label>服务器密码<input type="password" name="password" minlength="6" maxlength="128" autocomplete="current-password" required></label><button value="login">登录</button><button class="alt" value="register">创建账号</button></form></section>
+<output id="notice" aria-live="polite"></output><div id="lobby" hidden><p class="stats" id="identity"></p><div class="grid">
+<section><h2>世界聊天</h2><div class="feed" id="world"></div><form data-chat="world"><label>世界消息<input name="message" maxlength="500" required></label><button>发送</button></form></section>
+<section><h2>我的公会</h2><div id="membership"></div><div id="guildChat"><div class="feed" id="guild"></div><form data-chat="guild"><label>公会消息<input name="message" maxlength="500" required></label><button>发送</button></form></div>
+<form id="create"><label>公会名<input name="name" maxlength="40" required></label><label>简称<input name="tag" maxlength="8" required></label><label>加入方式<select name="access"><option value="open">公开加入</option><option value="closed">会长审批</option></select></label><button>创建公会</button></form><button id="leave" class="alt">退出公会</button></section>
+<section><h2>公会列表</h2><div id="guilds"></div></section>
+<section><h2>玩家与对战</h2><p class="muted">打开游戏内的 PvP 菜单可以部署阵型并加入匹配。邀请会送达对方在线的游戏客户端。</p><div id="players"></div></section>
+<section><h2>我的对战记录</h2><div id="results"></div></section></div></div></main><script src="/community.js"></script></html>

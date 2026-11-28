@@ -1,0 +1,7 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>玩家管理 · 本机指挥部</title><link rel="stylesheet" href="/local/realm.css">
+<header><div><b>BATTLE NATIONS</b><a href="/local/">返回本机指挥部</a></div></header>
+<main><h1>玩家管理</h1><section><label>当前操作的玩家<select id="player"></select></label><p class="stats" id="balance"></p><a class="action" id="publish">管理此玩家的活动</a> <a class="action" href="/local/">管理全服活动</a></section>
+<div class="grid"><section><h2>调整物资</h2><form id="wallet"><label>物资<select id="field"></select></label><label>增减数量<input name="delta" type="number" min="-10000000" max="10000000" required placeholder="正数增加，负数扣除"></label><button>调整余额</button></form></section>
+<section><h2>调整部队</h2><form id="army"><label>玩家单位<select id="unit"></select></label><label>增减数量<input name="delta" type="number" min="-1000" max="1000" required></label><button>调整部队</button></form></section>
+<section><h2>刷新自然 Boss</h2><form id="boss"><label>遭遇组<select id="table"></select></label><p class="muted">沿用地图、等级和前置任务条件。同组 Boss 已在场时会显示提示。</p><button>立即刷新</button></form></section></div>
+<output id="notice" aria-live="polite"></output><section><h2>最近调整</h2><div id="history"></div></section></main><script src="/local/operator.js"></script></html>
