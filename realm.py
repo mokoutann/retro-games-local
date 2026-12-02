@@ -14,6 +14,10 @@ from copy import copy
 from local_services import bounded
 from progression import now_ms
 import realm_friends
+import realm_mail
+import realm_assistance
+import realm_competition
+import realm_raids
 
 
 def label(value, maximum=32):
@@ -31,8 +35,10 @@ class Realm:
         self.lock=home.lock
         self.root=home.path.parent
         self.games=OrderedDict()
+        self.competition_cache={}
         self.guild_rules = home.asset("GuildConfig")
         self.sessions={}
+        self.last_seen={}
         self.channels={}
         self.db=sqlite3.connect(self.root/"community.sqlite3",check_same_thread=False)
         self.db.row_factory=sqlite3.Row
@@ -53,17 +59,43 @@ class Realm:
                 CREATE TABLE IF NOT EXISTS friends(a TEXT,b TEXT,sender TEXT,state TEXT,PRIMARY KEY(a,b));
                 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY,room TEXT,player TEXT,body TEXT,stamp INTEGER);
                 CREATE INDEX IF NOT EXISTS message_room ON messages(room,id);
+                CREATE TABLE IF NOT EXISTS mail(id INTEGER PRIMARY KEY,sender TEXT NOT NULL,recipient TEXT NOT NULL,
+                    body TEXT NOT NULL,stamp INTEGER NOT NULL,ticket TEXT,UNIQUE(sender,ticket));
+                CREATE INDEX IF NOT EXISTS mail_inbox ON mail(recipient,sender,id);
+                CREATE TABLE IF NOT EXISTS mail_cursors(player TEXT,peer TEXT,seen INTEGER,hidden INTEGER,PRIMARY KEY(player,peer));
+                CREATE TABLE IF NOT EXISTS building_help(id INTEGER PRIMARY KEY,owner TEXT,helper TEXT,building TEXT,
+                    kind TEXT,stamp INTEGER,reward TEXT,remaining INTEGER,ticket TEXT,state TEXT DEFAULT 'pending',UNIQUE(helper,ticket));
+                CREATE TABLE IF NOT EXISTS building_help_replies(owner TEXT,ticket TEXT,building TEXT,response TEXT,
+                    PRIMARY KEY(owner,ticket,building));
+                CREATE INDEX IF NOT EXISTS building_help_owner ON building_help(owner,state,building);
                 CREATE TABLE IF NOT EXISTS publications(id TEXT PRIMARY KEY,data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS migrations(name TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS defenses(player TEXT PRIMARY KEY,formation TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS matches(id TEXT PRIMARY KEY,data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS results(id INTEGER PRIMARY KEY,player TEXT,data TEXT NOT NULL,match TEXT,UNIQUE(player,match));
                 CREATE TABLE IF NOT EXISTS arena_mission_events(id INTEGER PRIMARY KEY,player TEXT NOT NULL,match TEXT NOT NULL,events TEXT NOT NULL,UNIQUE(player,match));
+                CREATE TABLE IF NOT EXISTS arena_entries(player TEXT NOT NULL,ticket TEXT NOT NULL,match TEXT NOT NULL,PRIMARY KEY(player,ticket));
+                CREATE TABLE IF NOT EXISTS land_raids(id TEXT PRIMARY KEY,attacker TEXT NOT NULL,defender TEXT NOT NULL,
+                    ticket TEXT,state TEXT NOT NULL,expires INTEGER NOT NULL,zone TEXT NOT NULL,UNIQUE(attacker,ticket));
+                CREATE INDEX IF NOT EXISTS land_raid_visit ON land_raids(defender,expires);
+                CREATE TABLE IF NOT EXISTS land_loot(defender TEXT NOT NULL,building TEXT NOT NULL,ready INTEGER NOT NULL,PRIMARY KEY(defender,building));
+                CREATE TABLE IF NOT EXISTS land_revisions(defender TEXT PRIMARY KEY,stamp INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS async_cursors(player TEXT PRIMARY KEY,last INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS victory_scores(player TEXT,reset INTEGER,points INTEGER,PRIMARY KEY(player,reset));
+                CREATE TABLE IF NOT EXISTS arena_clocks(player TEXT PRIMARY KEY,reset INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS async_ratings(player TEXT PRIMARY KEY,rating INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS async_defenses_taken(player TEXT PRIMARY KEY,fights INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS async_recent_attacks ON matches(json_extract(data,'$.attacker'),json_extract(data,'$.mode'));
+                CREATE TABLE IF NOT EXISTS live_friend_rewards(player TEXT,other TEXT,stamp INTEGER NOT NULL,PRIMARY KEY(player,other));
             """)
             self.home_id=home.profile["player_id"]
             self.db.execute("INSERT OR IGNORE INTO players(id,name) VALUES(?,?)",(self.home_id,"本机指挥官"))
+            if not self.one("SELECT 1 FROM migrations WHERE name='async-ratings'"):
+                self.db.execute("INSERT OR REPLACE INTO async_ratings SELECT json_extract(data,'$.attacker') a, "
+                    "sum(CASE WHEN json_extract(data,'$.winner')=json_extract(data,'$.attacker') THEN 1 ELSE -1 END) "
+                    "FROM matches WHERE json_extract(data,'$.mode')='async' AND json_extract(data,'$.finished')=1 "
+                    "AND coalesce(json_extract(data,'$.retreated'),0)=0 GROUP BY a")
+                self.db.execute("INSERT INTO migrations VALUES('async-ratings')")
             if not self.one("SELECT 1 FROM migrations WHERE name='solo-chat'"):
                 self.db.executemany("INSERT INTO messages(room,player,body,stamp) VALUES('world',?,?,?)",
                     [(self.home_id,m["message"],m["timestamp"]) for m in home.progress.services.messages])
@@ -71,6 +103,7 @@ class Realm:
         from realm_pvp import Arena
         self.arena=Arena(self)
         home.realm=self
+        realm_assistance.settle_helper(self,home)
         self.arena.apply_mission_results(home)
         self.settle_guild_charges(home)
         self.apply_publications(home)
@@ -105,10 +138,14 @@ class Realm:
             pid=row["id"]
         else:
             raise ValueError("账号或密码错误")
+        self.reset_defenses_on_login(pid)
         self.prune()
         token=secrets.token_urlsafe(32)
         self.sessions[token]=(pid,time.monotonic()+43200)
         return token,pid
+
+    def reset_defenses_on_login(self,pid):
+        with self.db:self.db.execute("DELETE FROM async_defenses_taken WHERE player=?",(pid,))
 
     def prune(self):
         now=time.monotonic()
@@ -142,6 +179,7 @@ class Realm:
             self.games[pid]=game
             if len(self.games)>4:
                 self.games.popitem(last=False)
+        realm_assistance.settle_helper(self,game)
         self.settle_guild_charges(game)
         self.arena.apply_mission_results(game)
         self.apply_publications(game)
@@ -197,6 +235,12 @@ class Realm:
                 row["template"] = item["template"]
                 calendar["events"].append(row)
         return calendar
+
+    def news(self,stamp):
+        calendar=self.publication_calendar(stamp)
+        return sorted(({"id":row["id"],"title":row["name"],"timestamp":row["start"],
+                        "contents":row.get("contents","") or row["name"]} for rows in calendar.values()
+                       for row in rows if row["active"]),key=lambda item:(item["timestamp"],item["id"]),reverse=True)
 
     def roster(self):
         return [{"id":r["id"],"name":self.name(r["id"]),"home":r["id"]==self.home_id}
@@ -443,6 +487,13 @@ class Realm:
                 self.db.execute("INSERT INTO members VALUES(?,?,?)",(entrant,dest,now_ms()))
                 self.db.execute("DELETE FROM requests WHERE player=?",(entrant,))
                 self.db.execute("DELETE FROM guild_invites WHERE player=?",(entrant,))
+            elif cmd=="editGuild":
+                if not gid or rank(pid) not in ("Leader","ViceLeader"):
+                    raise ValueError("需要公会管理权限")
+                if not isinstance(d.get("desc"),str) or type(d.get("isOpen")) not in (int,bool) or d["isOpen"] not in (0,1):
+                    raise ValueError("公会设置无效")
+                self.db.execute("UPDATE guilds SET tag=?,description=?,open=? WHERE id=?",
+                                (label(d.get("tag"),8),d["desc"][:240],int(d["isOpen"]),gid))
             elif cmd=="setGuildMessage":
                 if rank(pid) not in leadership:raise ValueError("需要公会管理权限")
                 self.db.execute("UPDATE guilds SET motto=? WHERE id=?",(label(d.get("message"),240),gid))
@@ -495,7 +546,38 @@ class Realm:
                     self.db.execute("INSERT INTO guild_ranks(player,rank) VALUES(?,?) ON CONFLICT(player) DO UPDATE SET rank=excluded.rank",(target,new_rank))
         return self.guild_view(pid)
 
-    def chat(self,pid,room,message=None,cursor=0):
+    def require_friend(self, visitor, target):
+        a, b = sorted((visitor, target))
+        if not self.one("SELECT 1 FROM friends WHERE a=? AND b=? AND state='friends'", a, b):
+            raise ValueError("目前只能访问已互加好友的玩家基地")
+
+    def friend_land(self, visitor, target):
+        self.require_friend(visitor,target)
+        game = self.player(target)
+        # The OpponentLand scene consumes map entities, not the owner's full home snapshot.
+        visible = {"Placeable", "Construction", "ResourceTile", "BuildingUpgrade", "RequireWorkers",
+                   "RadialModBuffable", "DefenseStructure", "Garrison","ShieldGenerator","BattleReward"}
+        entities = {key: {"type": entity["type"], "c": {k: deepcopy(v) for k,v in entity["c"].items() if k in visible}}
+                    for key,entity in game.progress.entities.items()}
+        help_rules=game.progress.campaign.help_rules
+        used=realm_assistance.recent(self,visitor,target,now_ms(),help_rules)
+        pending={r["building"]:r for r in self.db.execute(
+            "SELECT building,count(*) n,max(helper=?) mine FROM building_help WHERE owner=? AND state='pending' GROUP BY building",
+            (visitor,target))}
+        for key,entity in entities.items():
+            if realm_assistance.rules(game,key):
+                row=pending.get(key)
+                can=realm_assistance.available(game,key,used,help_rules["maxAssists"],row["n"] if row else 0)
+                entity["c"]["Assistance"]={"_t":"Assistance","assistable":bool(can and not (row and row["mine"]))}
+        zones,withdraws=realm_raids.land(self,target)
+        entities=realm_raids.loot_view(self,game,entities)
+        return {"user": {"type":"user", "id":target, "username":self.name(target),
+                         "level":game.progress.player["experience"]["level"], "iconUrl":game.portrait_url()},
+                "land":deepcopy(game.progress.player["land"]), "entities":entities,
+                "battle":{"canBeAttacked":realm_raids.ready(game) and realm_raids.ready(self.player(visitor)),"zones":zones,"withdraws":withdraws}, "remainingAssists":max(0,help_rules["maxAssists"]-len(used)),
+                "lastModifiedAt":max(game.path.stat().st_mtime_ns//1_000_000,realm_raids.revision(self,target))}
+
+    def chat(self,pid,room,message=None,cursor=0,*,count_only=False):
         if room=="guild":
             gid=self.membership(pid)
             if not gid:raise ValueError("请先加入公会")
@@ -505,24 +587,47 @@ class Realm:
             with self.db:
                 self.db.execute("INSERT INTO messages(room,player,body,stamp) VALUES(?,?,?,?)",
                                 (room,pid,label(message,500),now_ms()))
-        rows=self.db.execute("SELECT * FROM messages WHERE room=? AND id>? ORDER BY id DESC LIMIT 100",(room,int(cursor or 0))).fetchall()
+        cursor = max(0,int(cursor or 0))
+        if count_only:
+            return self.one("SELECT COUNT(*) FROM messages WHERE room=? AND id>?",room,cursor)[0]
+        # First open shows recent history. While catching up, advance from the last delivered ID.
+        if cursor:
+            rows=self.db.execute("SELECT * FROM messages WHERE room=? AND id>? ORDER BY id LIMIT 100",(room,cursor)).fetchall()
+        else:
+            rows=reversed(self.db.execute("SELECT * FROM messages WHERE room=? ORDER BY id DESC LIMIT 100",(room,)).fetchall())
+        rows=list(rows)
         portraits = {pid: self.portrait(pid) for pid in {r["player"] for r in rows}}
         messages=[{"id":r["id"],"playerId":r["player"],"username":self.name(r["player"]),"iconUrl":portraits[r["player"]],"message":r["body"],
-                   "timestamp":r["stamp"],"chatType":0} for r in reversed(rows)]
+                   "timestamp":r["stamp"],"chatType":0} for r in rows]
         return {"lastShownMessageId":messages[-1]["id"] if messages else int(cursor or 0),"messages":messages}
 
     def native(self,g,cmd,d,route=""):
         pid=g.profile["player_id"]
         try:
+            result=realm_raids.request(self,g,cmd,d)
+            if result is not None:return result
+            if cmd=="assistBuilding" and isinstance(d.get("helpee"),str) and self.name(d["helpee"]):
+                return realm_assistance.offer(self,g,d["helpee"],str(d.get("id","")),d.get("_localOrder"))
+            if cmd in ("acceptAssistance","rejectAssistance"):
+                return realm_assistance.accept(self,g,cmd,d)
+            if cmd in realm_mail.COMMANDS:
+                return realm_mail.handle(self,pid,cmd,d)
+            if "bn-invasion" in route or "bn-minigvg" in route:
+                competition=realm_competition.native(self,g,cmd,d,route)
+                if competition is not None:return competition
             if cmd in realm_friends.COMMANDS:
                 return realm_friends.handle(self,pid,cmd,d)
             if cmd in ("sendGuildChatMessage","getGuildChatMessages","getGuildChatMessagesCount"):
+                if cmd == "getGuildChatMessagesCount":
+                    count=self.chat(pid,"guild" if self.membership(pid) else "world",
+                                    cursor=d.get("lastShownMessageId",0),count_only=True)
+                    return {"guildChatMessagesCount":count}
                 feed=self.chat(pid,"guild" if self.membership(pid) else "world",
                                d.get("message") if cmd=="sendGuildChatMessage" else None,d.get("lastShownMessageId",0))
                 return {"guildChatMessages":feed,"guildChatMessagesCount":len(feed["messages"])}
             if cmd in ("createBNGuild","donateGoldToGuild"):
                 return self.paid_guild_action(g,cmd,d)
-            if cmd in ("createGuild","leaveGuild","tryJoinGuild","acceptRequestToJoinGuild","setGuildMessage",
+            if cmd in ("createGuild","leaveGuild","tryJoinGuild","acceptRequestToJoinGuild","setGuildMessage","editGuild",
                        "sendGuildInvite","rejectGuildInvite","rejectRequestToJoinGuild","kickGuildMember",
                        "changeGuildLeader","setGuildMemberToTitle","promoteToOfficer","promoteToViceLeader","demoteToMember"):
                 return self.guild_action(pid,cmd,d)

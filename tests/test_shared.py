@@ -149,13 +149,27 @@ class SharedTest(unittest.TestCase):
                 second=Wire(stack,stack.enter_context(gateway(b,0,0,lambda _:None))[1])
                 aa=first.call("guestLogin")["uuid"];bb=second.call("guestLogin")["uuid"]
                 self.assertNotEqual(aa,bb)
+                self.assertTrue(first.call("sendConversationMessage",{"recipientUuid":bb,"content":"活动开始了"},"chat")["success"])
+                self.assertEqual(second.call("getUnreadCount",{},"chat")["unreadCount"],1)
+                messages=second.call("getConversationMessages",{"withUuid":aa},"chat")["conversationMessages"]
+                self.assertEqual(messages["messages"][-1]["m"],"活动开始了")
+                second.call("markAsReadUntil",{"recipientUuid":aa,"readMessageId":messages["lastMessageId"]},"chat")
+                self.assertEqual(second.call("getUnreadCount",{},"chat")["unreadCount"],0)
+                self.assertFalse(first.call("retrievePlayerLandPossiblyCompressed",{"id":bb})["success"])
+                first.call("inviteFriend",{"uuid":bb})
+                second.call("addFriend",{"uuid":aa})
+                self.assertEqual(first.call("getMutualFriends")["friends"][0]["uuid"],bb)
+                visited=first.call("retrievePlayerLandPossiblyCompressed",{"id":bb})["u"]
+                self.assertEqual(visited["user"]["id"],bb)
+                self.assertEqual(visited["land"],second.call("retrieveMyLandPossiblyCompressed")["u"]["player"]["land"])
                 def change(pid,action,**fields):return {"player":pid,"requestId":str(uuid.uuid4()),"action":action,**fields}
                 req=change(aa,"adjust",field="nano",delta=80)
                 admin(req);admin(req);admin(change(aa,"adjust",field="nano",delta=-5))
                 self.assertEqual(a.post("/v1/state",{})["me"]["nano"],75)
                 self.assertEqual(b.post("/v1/state",{})["me"]["nano"],0)
                 with self.assertRaises(HTTPError):admin(change(bb,"adjust",field="nano",delta=-2))
-                for p in (aa,bb):admin(change(p,"unit",unit="s_trooper",delta=2))
+                # Three consecutive live matches require three separately available units.
+                for p in (aa,bb):admin(change(p,"unit",unit="s_trooper",delta=3))
                 group=first.call("createGuild",{"name":"共同前哨","tag":"BN","startOpen":True})
                 gid=group["gameGuild"]["guildId"]
                 self.assertEqual(second.call("tryJoinGuild",{"guildId":gid})["gameGuild"]["guildId"],gid)
@@ -171,6 +185,10 @@ class SharedTest(unittest.TestCase):
                 self.assertFalse(any(c["name"]=="甲的补给" for c in cards(second)))
                 global_event=change("all","publish",event={"kind":"gift","name":"全服补给","money":30})
                 admin(global_event);admin(global_event)
+                manifest=second.call("getNewsUrls",{},"gameConf")["community"]+"zh-Hans/manifest.json"
+                with urlopen(manifest) as response:articles=json.load(response)["articles"]
+                self.assertEqual([item["title"] for item in articles],["全服补给"])
+                with urlopen(articles[0]["URL"]) as response:self.assertIn("全服补给",response.read().decode())
                 for target in ("all",aa,bb):
                     with urlopen(local+"/local/state?publishFor="+target) as resp:
                         panel=json.load(resp)
@@ -204,6 +222,7 @@ class SharedTest(unittest.TestCase):
                 first.call("setDefenseFormation",{"units":formation},"bn-async")
                 self.assertTrue(any(v["playerID"]==aa for v in second.call("findMatches",{},"bn-async")["opponents"]))
                 self.assertTrue(second.call("setupCombatAgainstPlayer",{"playerID":aa},"bn-async")["Entry"])
+                admin(change(bb,"adjust",field="pvp_energy",delta=1000))
                 async_match=second.call("startCombatAgainstPlayer",{"enemyId":aa,"units":formation},"bn-async")
                 won=second.call("advanceBattle",{"battleId":async_match["id"],"athd":{"1":55},"done":True},"bn-async")
                 self.assertEqual(won["winner"],bb)
@@ -229,8 +248,9 @@ class SharedTest(unittest.TestCase):
                 self.assertEqual(second.call("getPvPInfo")["victoryPoints"]["points"],4)
                 self.assertFalse(second.call("collectPvPRewards",{"slot":0})["success"])
                 for _ in range(2):
-                    first.call("getMatch",{"units":formation},"bn-pvp")
+                    self.assertTrue(first.call("getMatch",{"units":formation},"bn-pvp")["waiting"])
                     rematch=second.call("getMatch",{"units":formation},"bn-pvp")
+                    self.assertIn("id",rematch,rematch)
                     first.call("cancelBattle",{"battleId":rematch["id"]},"bn-pvp")
                 prize=second.call("collectPvPRewards",{"slot":0})
                 self.assertTrue(prize["victoryPoints"]["rewardsCollected"][0])

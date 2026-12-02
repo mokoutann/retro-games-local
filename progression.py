@@ -31,6 +31,21 @@ VERIFIED_CLAIM_CONDITIONS = {
     "DefeatEncounter", "DefeatEncounterSet", "AttackNPCBuilding",
 }
 
+# These actions have an authoritative server-side counter. Check new claims, while
+# preserving ready rewards from older releases that did not record every action.
+RECORDED_CLAIM_CONDITIONS = VERIFIED_CLAIM_CONDITIONS | {
+    "CollectJob", "StartJob", "CollectProject", "StartProject", "CollectTaxes", "TurnIn",
+    "MinResources", "Level", "BuildingAssisted", "FinishBattle", "UnitsKilled",
+}
+
+ENTITY_ACTIONS = frozenset({
+    "collectConstructionWithMods","hurryConstruction","moveBuildingWithMods",
+    "sellBuildingWithMods","sellResourceBuildingWithMods","startProject2","startJob",
+    "collectProject","collectJob","hurryJobProduction","hurryProjectProduction",
+    "collectTaxes","toggleBuilding","repairDefenseStructure","collectRepairDefenseStructure","hurryRepairDefenseStructure",
+    "startBuildingUpgrade","collectBuildingUpgrade","hurryBuildingUpgrade","setShieldStatus","hurryShield",
+})
+
 HOVER_WEAPONS = {"solo_hover_cannon": "hovertank_1shot", "solo_hover_laser": "hovertank_lasershot",
                  "solo_hover_rockets": "rockets_checker"}
 
@@ -91,8 +106,9 @@ class Progress:
                     and not experience.get("hasEarnedPrestigeForThisLevelCap")):
                 self.settle_prestige(experience, migrating=True)
         self.currency_costs = read_asset("currencyCosts")
-        self.hurry_resources_per_pod = next(row["config"]["hurryResourcesPerCost"]
+        self.currency_rules = next(row["config"]
             for row in read_asset("Managers") if isinstance(row, dict) and row["name"] == "CurrencyManager")
+        self.hurry_resources_per_pod = self.currency_rules["hurryResourcesPerCost"]
         self.expansion_costs = read_asset("ExpandLandCosts")
         self.initial_plots = read_asset(profile["layout"]).get("initialExpansions", [])
         self.troops = read_asset("BattleUnits")
@@ -128,9 +144,12 @@ class Progress:
                 repaired_decoration = True
             if "Depot" in config:
                 entity["c"].setdefault("Depot", {"_t": "Depot"}).setdefault("haulersAssigned", 0)
+            if "ShieldGenerator" in config:
+                entity["c"].setdefault("ShieldGenerator", {"_t":"ShieldGenerator","on":True,"lastTurnedOffAt":0})
         self.care = ArmyCare(self, read_asset("TransformationTables"))
         settings = read_asset("BattleConfig")["settings"]
-        self.injury_chance = settings["unitInjuredPercent"]
+        self.healing_tags = {row["componentConfigs"]["Healing"]["tag"] for row in self.compositions.values()
+                             if "Healing" in row["componentConfigs"]}
         self.deploy_limits = {tag: row["deployLimit"] for tag, row in settings["unitTagMetaData"].items()
                               if "deployLimit" in row}
         self.loot_tables = read_asset("RewardTables")["rewardsMap"]
@@ -219,6 +238,12 @@ class Progress:
         if not isinstance(approved, dict):
             return None
         approved = approved.get("costReduction", approved)
+        if isinstance(approved, dict) and isinstance(approved.get("resources"), dict):
+            stock_approval = approved["resources"]
+            other = {k:v for k,v in approved.items() if k != "resources"}
+            if other.keys() & stock_approval.keys() or {"money","z2points","currency"} & stock_approval.keys():
+                return None
+            approved = {**other, **stock_approval}
         if not isinstance(approved, dict) or any(type(n) is not int or n < 0 for n in approved.values()):
             return None
         missing = {}
@@ -226,7 +251,10 @@ class Progress:
             owned = wealth["money"] if key == "money" else wealth["resources"].get(key, 0)
             if needed > owned:
                 missing[key] = needed - owned
-        if missing != {k:n for k,n in approved.items() if n}:
+        # Production may credit materials between the client quote and this request.
+        # Use the cheaper current shortfall, within the quantities the player confirmed.
+        if (any(n and (k not in required or n > required[k]) for k,n in approved.items())
+                or any(n > approved.get(k, 0) for k,n in missing.items())):
             return None
         for key, count in missing.items():
             cost = self.missing_resource_price(key, count)
@@ -322,12 +350,13 @@ class Progress:
 
     def missing_verified_objective(self, mid, entry, *, explicit=False):
         counts = entry.get("objectives", {}).get("prereqs", {})
+        checked = VERIFIED_CLAIM_CONDITIONS if explicit else RECORDED_CLAIM_CONDITIONS
         for key, objective in self.definitions[mid].get("objectives", {}).items():
             rule = objective["prereq"]
             saved = counts.get(key, {})
-            if (rule["_t"].removesuffix("PrereqConfig") in VERIFIED_CLAIM_CONDITIONS
+            if (rule["_t"].removesuffix("PrereqConfig") in checked
                     and (not explicit or "currentCount" in saved)
-                    and saved.get("currentCount", 0) < rule.get("count", 1)):
+                    and saved.get("currentCount", 0) < int(rule.get("count", 1))):
                 return True
         return False
 
@@ -335,12 +364,13 @@ class Progress:
         mid = data.get("missionId")
         if mid not in self.definitions:
             return False
-        if mid in self.missions["completedMissions"]:
+        already_claimed = mid in self.missions["completedMissions"]
+        if already_claimed and cmd != "syncStep":
             return cmd in ("scheduleMission", "startMission", "completeMission")
         config = self.definitions[mid]
         active, finished = self.missions["activeMissions"], self.missions["finishedMissions"]
         pending = self.missions["pendingMissions"]
-        if (mid not in finished and
+        if (not already_claimed and mid not in finished and
                 not self.campaign.mission_event_open(config, starting=mid not in active and cmd in ("scheduleMission", "startMission"))):
             return False
         if cmd == "scheduleMission":
@@ -355,14 +385,16 @@ class Progress:
             self.place_encounters(mid)
             self.objective_event("MissionStarted", mid)
         elif cmd == "syncStep":
-            if mid not in active:
-                return False
             key = str(data.get("objectiveId", ""))
             item = config.get("objectives", {}).get(key)
             step = str(data.get("stepId", ""))
-            if item is None or step not in {str(i) for i in range(len(item.get("steps", [])))}:
+            if item is None or step not in {str(i) for i in range(len(item.get("steps", []))+1)}:
                 return False
-            active[mid]["currentSteps"][key] = step
+            if mid in finished or already_claimed:
+                return True
+            if mid not in active:
+                return False
+            active[mid]["currentSteps"][key] = str(max(int(step),int(active[mid]["currentSteps"].get(key,0))))
         elif cmd == "completeMission":
             if mid not in active and mid not in finished:
                 return False
@@ -455,24 +487,33 @@ class Progress:
                                   for k, o in objectives.items()):
                 self.missions["finishedMissions"][mid] = active.pop(mid)
                 changed = True
-                if self.definitions[mid].get("forceCollect"):
+                # Scripted endings are presented by the client before it acknowledges the reward.
+                if self.definitions[mid].get("forceCollect") and not self.definitions[mid].get("finishScript"):
                     self.mission_command("completeMission", {"missionId": mid})
         return changed
 
     def create(self, data, swap_cost=None):
+        if type(data.get("id")) not in (str,int) or not str(data["id"]):
+            return False
+        created = data.get("createdAt")
+        if isinstance(created, str) and created.isascii() and created.isdecimal():
+            created = int(created)
+        if type(created) is not int or created < 0:
+            return False
         key = str(data["id"])
         kind = data.get("type", data.get("buildingType"))
-        if key in self.entities or kind not in self.compositions:
+        if key in self.entities or not isinstance(kind,str) or kind not in self.compositions:
             return False
         cfg = self.compositions[kind]["componentConfigs"]
         menu_rules = cfg.get("StructureMenu", {}).get("prereq", {}).values()
         if (any(r.get("_t") == "SingleEntityPrereqConfig" and r["entityId"] == kind for r in menu_rules)
                 and not all(self.campaign.rule(rule) for rule in menu_rules)):
             return False
-        created = int(data["createdAt"])
         duration = cfg.get("Construction", {}).get("buildTime", 0)
         cost = cfg.get("StructureMenu", {}).get("cost", {})
         if "Expansion" in cfg:
+            if not all(type(data.get(field)) is int for field in ("expansionX","expansionY")):
+                return False
             plot = [data["expansionX"], data["expansionY"]]
             owned = self.player["land"]["expansions"]
             pending = self.profile.setdefault("expanding", {})
@@ -497,6 +538,7 @@ class Progress:
                                          cfg.get("RequireWorkers", {}).get("workers", 0)},
                       "Taxes": {"lastCollectedAt": created, "timeTillReady": 0, "permanentlyOff": 0},
                       "DefenseStructure": {"state": "normal", "startRepairAt": 0},
+                      "ShieldGenerator": {"on":True,"lastTurnedOffAt":0},
                       "Expansion": {}, "Job": {}, "Project": {}, "Depot": {"haulersAssigned": 0}}
         for name, props in properties.items():
             if name in cfg:
@@ -572,7 +614,9 @@ class Progress:
             health[str(troop["id"])] = int(troop.get("hp", stats["hp"]))
         seed = now_ms() % 2147483647
         self.profile["pve"] = {"zone": zone["id"], "units": data.get("units", []),
-                                "enemyHealth": health, "seed": seed}
+                               "enemyHealth": health, "seed": seed,"round":1,
+                               "battleXpBoost":self.services.multiplier("xp",now_ms()),
+                               "battleSpBoost":self.services.multiplier("sp",now_ms())}
         if zone.get("bossStrike"):
             self.profile["pve"]["bossEncounter"]=zone
         elif zone.get("npcRaid"):
@@ -584,9 +628,88 @@ class Progress:
                 rank = self.profile.get("customization",{}).get(kind,{}).get("lvl",0)
                 own[str(unit["unitId"])] = int(self.troops[kind]["stats"][rank]["hp"])
         self.profile["pve"]["ownHealth"] = own
+        battle=self.profile["pve"]
+        self.battle_units(battle,zone)
         return {"id": zone["id"], "battleId": zone["id"], "baseSeed": seed,
-                "battleXpBoost": self.services.multiplier("xp",now_ms()), "battleSpBoost": self.services.multiplier("sp",now_ms()),
+                "battleXpBoost":battle["battleXpBoost"], "battleSpBoost":battle["battleSpBoost"],
                 "bsPointPercent":100}
+
+    def battle_zone(self,battle):
+        return (battle.get("expiredEncounter") or battle.get("bossEncounter") or battle.get("raidEncounter")
+                or self.campaign.find_zone(battle["zone"]))
+
+    def battle_units(self,battle,zone):
+        if "unitLayouts" in battle:
+            return battle["unitLayouts"]
+        layouts={}
+        for side,rows,health in (("own",battle["units"],battle.get("ownHealth",{})),("enemy",zone["units"],battle["enemyHealth"])):
+            layout=layouts[side]={}
+            for row in rows:
+                kind=row.get("unitType") or row.get("unitName")
+                if kind not in self.troops:continue
+                uid=row["unitId"] if side=="own" else row["id"]
+                rank=row.get("level",self.profile.get("customization",{}).get(kind,{}).get("lvl",0) if side=="own" else 0)
+                stats=self.troops[kind]["stats"][rank]
+                tile=row.get("tileId",row.get("gridId",0))
+                weapons={name:{"weaponAmmo":w.get("stats",{}).get("ammo",0),"reloadTime":0}
+                         for name,w in self.troops[kind].get("weapons",{}).items()}
+                layout[str(uid)]={**row,"id":uid,"unitType":kind,"unitName":kind,"level":rank,"tileId":tile,"gridId":tile,
+                                  "hp":health.get(str(uid),stats["hp"]),"armor":row.get("armor",stats.get("armorHp",0)),
+                                  "waveNumber":row.get("waveNumber",0),"weapons":weapons}
+        battle["unitLayouts"]=layouts
+        return layouts
+
+    def battle_state(self,data,user):
+        battle=self.profile.get("pve")
+        if not battle or str(data.get("battleId",""))!=battle["zone"]:
+            return stale_battle("这场战斗已经结束或不属于当前账号。")
+        zone=self.battle_zone(battle)
+        if not zone:
+            return stale_battle("地图上的战场已经失效。")
+        owner=self.profile["player_id"]
+        land=zone.get("landId","")
+        if data.get("landUserId") not in (None,"",owner,land,owner+"/"+land):
+            return stale_battle("这场战斗不属于该地图。")
+        layouts=self.battle_units(battle,zone)
+        encounter=self.campaign.armies.get(zone.get("encounterId"),{})
+        attacking=encounter.get("isPlayerAttacker",True)
+        own_role,enemy_role=("attacker","defender") if attacking else ("defender","attacker")
+        enemy={"id":zone.get("defenderId") or zone.get("landId") or zone.get("encounterId"),
+               "type":"npc" if zone.get("npcRaid") else "encounterArmy",
+               "username":zone.get("defenderUserName") or zone.get("landId") or zone.get("encounterId"),
+               "level":zone.get("defenderLevel",1),"iconUrl":zone.get("defenderIconUrl","")}
+        players={}
+        for side,role,identity in (("own",own_role,user),("enemy",enemy_role,enemy)):
+            units=layouts[side]
+            wave=min((u["waveNumber"] for u in units.values() if u["hp"]>0),default=0)
+            players[role]={"user":identity,"layout":{"currentWave":wave,"collapseCount":0,"waveRound":battle.get("round",1),
+                                                    "units":units}}
+        mode=zone.get("mode") or zone.get("missionType","occupy")
+        config=self.campaign.battle_rules["zones"].get(mode,{})
+        state={"id":battle["zone"],"round":battle.get("round",1),"baseSeed":battle["seed"],
+               "battleXpBoost":battle.get("battleXpBoost",100),"battleSpBoost":battle.get("battleSpBoost",100),
+               "players":players,"layoutId":zone.get("layoutId") or encounter.get("layoutId") or config.get("layout","equal_5x3"),
+               "missionType":mode,"rewards":config.get("combatRewards",{})}
+        if zone.get("bossStrike"):state["bossEventId"]=zone["localEvent"]
+        return {"state":state}
+
+    def heal_battle_unit(self,data):
+        battle=self.profile.get("pve")
+        if not battle or str(data.get("battleId",""))!=battle["zone"]:return False
+        zone=self.battle_zone(battle)
+        key=str(data.get("unitId",""))
+        if not zone:return False
+        unit=self.battle_units(battle,zone)["own"].get(key)
+        if not unit or unit["hp"]<=0:return False
+        stats=self.troops[unit["unitName"]]["stats"][unit["level"]]
+        amount=self.campaign.battle_rules["settings"]["healHPPerCurrency"]
+        hp=min(amount,max(0,stats["hp"]-unit["hp"]))
+        armor=min(amount-hp,max(0,stats.get("armorHp",0)-unit["armor"]))
+        if not (hp or armor) or not self.spend({"currency":1}):return False
+        unit["hp"]+=hp
+        unit["armor"]+=armor
+        battle["ownHealth"][key]=unit["hp"]
+        return True
 
     def roll_loot(self, name, rng, visited=()):
         table = self.loot_tables.get(name, {})
@@ -717,14 +840,21 @@ class Progress:
         zid = str(data.get("battleId", ""))
         if not battle or zid != battle["zone"]:
             last = self.profile.get("last_pve", {})
-            return last.get("result", {}) if zid == last.get("zone") else {}
+            if zid == last.get("zone") and last.get("result"):
+                return last["result"]
+            return stale_battle("这场战斗已经失效，请回到地图重新选择敌军。")
         expired = battle.get("expiredMissionIds", ())
-        zone = battle.get("expiredEncounter") or battle.get("bossEncounter") or battle.get("raidEncounter") or self.campaign.find_zone(zid)
+        zone = self.battle_zone(battle)
         if not zone:
             self.profile.pop("pve")
-            return {}
+            return stale_battle("地图上的敌军已离开，请回到地图重新选择目标。")
         health = battle["enemyHealth"]
         own = battle.get("ownHealth",{})
+        deltas=("atad","athd","atsd","dtad","dthd","dtsd")
+        if any(not isinstance(data.get(k) or {},dict) or
+               any(type(v) is not int or v<0 for v in (data.get(k) or {}).values()) for k in deltas):
+            return stale_battle("回合数据无效。")
+        layouts=self.battle_units(battle,zone)
         for unit,damage in (data.get("dthd") or {}).items():
             if unit in own:
                 own[unit] = max(0,own[unit]-int(damage))
@@ -739,19 +869,44 @@ class Progress:
                     if (target and target["gridId"] == target_tile and
                             set(self.troops[target["unitName"]]["tags"]).intersection(capture["targets"])):
                         battle.setdefault("captured", []).append(unit)
+        if cmd=="advanceBattle":
+            for side,prefix,hp,actor in (("own","dt",own,"attacker"),("enemy","at",health,"defender")):
+                for key,u in layouts[side].items():
+                    u["hp"]=hp.get(key,u["hp"])
+                    u["armor"]=max(0,u["armor"]-(data.get(prefix+"ad") or {}).get(key,0))
+                    if key in (data.get(prefix+"sd") or {}):
+                        u["suppressed"]=bool(data[prefix+"sd"][key])
+                    for name,w in u["weapons"].items():
+                        if w["reloadTime"]>0:
+                            w["reloadTime"]-=1
+                            if not w["reloadTime"]:
+                                w["weaponAmmo"]=self.troops[u["unitName"]]["weapons"][name]["stats"].get("ammo",0)
+                unit=layouts[side].get(str(data.get(actor+"UnitId","")))
+                slot=data.get(actor+"Weapon")
+                ability=self.abilities.get(data.get(actor+"Ability"),{}).get("stats",{})
+                if unit and slot in unit["weapons"] and ability:
+                    weapon=unit["weapons"][slot]
+                    weapon["weaponAmmo"]=max(0,weapon["weaponAmmo"]-ability.get("ammoRequired",0))
+                    if not weapon["weaponAmmo"]:
+                        weapon["reloadTime"]=self.troops[unit["unitName"]]["weapons"][slot]["stats"].get("reloadTime",0)
+            battle["round"]=battle.get("round",1)+1
         if cmd == "advanceBattle" and not data.get("done"):
             return {}
         rewards, distribution = {}, {}
-        rng = random.Random(battle["seed"])
         casualties = {}
         for u in battle["units"]:
             kind = u["unitType"]
-            if not u.get("spawned") and own.get(str(u["unitId"]))==0 and self.care.available(kind)>0:
-                self.units[kind]-=1
-                casualties[kind]=casualties.get(kind,0)+1
-                if rng.randrange(100)<self.injury_chance:
-                    self.care.injured[kind]=self.care.injured.get(kind,0)+1
+            if u.get("spawned") or own.get(str(u["unitId"])) != 0 or self.care.available(kind) == 0:
+                continue
+            # Map defenses are buildings. Only roster units treated by a facility move to its patient list.
+            if self.healing_tags.isdisjoint(self.troops.get(kind, {}).get("tags", ())):
+                continue
+            self.units[kind] -= 1
+            casualties[kind] = casualties.get(kind, 0) + 1
+            self.care.injured[kind] = self.care.injured.get(kind, 0) + 1
         captured = set(battle.get("captured", ()))
+        if zone.get("npcRaid"):
+            self.campaign.record_raid_casualties(zone,health,now_ms())
         protected_lost = (any(u.get("mustNotDie") and health[str(u["id"])]==0 and str(u["id"]) not in captured
                               for u in zone["units"])
                           or any(u.get("mustNotDie") and own.get(str(u["unitId"]))==0 for u in battle["units"]))
@@ -793,7 +948,7 @@ class Progress:
             event["round"]=int(zid.rsplit("-",1)[-1])+1
         result = {"landRewards": {}, "killed": {self.profile["player_id"]: casualties}, "rewards": rewards,
                   "spDistribution": distribution, "bossPoints":points, "zone": zone["landBounds"]}
-        self.profile["last_pve"] = {"zone": zid, "result": result}
+        self.profile["last_pve"] = {"zone": zid, "result": result,"untreated":dict(casualties)}
         self.profile.pop("pve")
         return result
 
@@ -827,7 +982,8 @@ class Progress:
         supply[family] = value
         demand["lastUpdatedAt"] = stamp
 
-    def activity(self, cmd, data, entity):
+    def activity(self, cmd, data, entity, work_rate=100):
+        extra = 0
         project = "Project" in cmd
         component = "Project" if project else "Job"
         state = entity["c"].get(component)
@@ -863,6 +1019,12 @@ class Progress:
             total = data.get("cost", {}).get("totalCost", {})
             start = data["startedAt" if project else "createdAt"]
             duration = total.get("time", info.get("buildTime", 0) * 1000)
+            if project:
+                zone_quote=(data.get("cost",{}).get("multipliers") or {}).get("zone") or {}
+                if not isinstance(zone_quote,dict):return False
+                quoted=zone_quote.get("time") or 100
+                if type(quoted) not in (int,float) or not isfinite(quoted) or quoted<=0:return False
+                if work_rate!=100 or quoted!=100:duration=round(duration*10000/(work_rate*quoted))
             if not self.spend(total or info.get("cost", {}), data.get("costReduction")):
                 return False
             state["currentJob"] = {"_t": component + "Data", "jobId": name,
@@ -871,6 +1033,14 @@ class Progress:
                 state["currentJob"]["space"] = info.get("size", 1)
             else:
                 state["currentJob"]["rewards"] = rewards
+                envelope = data.get("rewards") or {}
+                breakdown = envelope.get("multipliers")
+                promos = breakdown.get("promos") if isinstance(breakdown, dict) else None
+                quoted = promos.get("xp") if isinstance(promos,dict) else None
+                if "id" in data:
+                    self.profile.setdefault("jobXpRates", {})[str(data["id"])] = {
+                        "quoted":quoted if type(quoted) is int and quoted >= 100 else 100,
+                        "started":self.services.multiplier("xp",now_ms())}
                 self.record_job_supply(name, data, start)
             self.objective_event("Start" + component, name)
         elif not job:
@@ -891,12 +1061,120 @@ class Progress:
                 rewards = self.production_rewards(job)
                 if not isinstance(rewards, dict):
                     return False
+                rates = self.profile.get("jobXpRates", {}).pop(str(data.get("id")),None)
+                if rates:
+                    quoted = rates["quoted"]
+                    applied = max(quoted,rates["started"],self.services.multiplier("xp",now_ms()))
+                    xp = int(rewards.get("XP",rewards.get("xp",0)))
+                    extra = xp * (applied - quoted) // quoted
+                    if extra:
+                        rewards = dict(rewards,XP=xp+extra)
                 self.grant(rewards, storage_limited=True)
             state.pop("currentJob")
             self.objective_event("Collect" + component, name)
-        return True
+        return {"localExtraJobXP":extra} if extra else True
 
-    def mutate(self, cmd, data):
+    def mutate(self, cmd, data, *, work_rate=100):
+        if cmd=="validDefLocs":
+            rows=data.get("locs")
+            if not isinstance(rows,list) or any(not isinstance(row,list) or len(row)!=2 or
+                    any(type(v) is not int for v in row) for row in rows):
+                return False
+            self.profile["defenseLocations"]=[list(point) for point in dict.fromkeys(tuple(row) for row in rows)]
+            return True
+        if cmd=="healGarrisonUnit":
+            key=str(data.get("garrisonId",""))
+            kind=data.get("unitName")
+            entity=self.entities.get(key)
+            if not entity or not self.care.heal_from("garrison/"+key,kind):return False
+            roster=self.care.garrisons.setdefault(key,[])
+            cap=self.compositions[entity["type"]]["componentConfigs"]["Garrison"]["unitCount"]
+            if len(roster)<cap:
+                roster.append(kind)
+                entity["c"]["Garrison"]={"_t":"Garrison","units":list(roster)}
+            return True
+        if cmd=="healPvPUnit":
+            return self.care.heal_from("pvp/"+str(self.profile.get("lastInjuredMatch","")),data.get("unitType"))
+        if cmd=="forceReloadAmmo":
+            battle=self.profile.get("pve")
+            if not battle or str(data.get("battleId",""))!=battle["zone"]:return False
+            zone=self.battle_zone(battle)
+            unit=self.battle_units(battle,zone)["own"].get(str(data.get("unitId",""))) if zone else None
+            slot=data.get("weaponId")
+            if not unit or unit["hp"]<=0 or not isinstance(slot,str) or slot not in unit["weapons"]:return False
+            weapon=unit["weapons"][slot]
+            stats=self.troops[unit["unitName"]]["weapons"][slot]["stats"]
+            if weapon["reloadTime"] or weapon["weaponAmmo"]>=stats.get("ammo",0) or stats.get("reloadTime",0)<=0:
+                return False
+            weapon["reloadTime"]=stats["reloadTime"]
+            return True
+        if cmd=="healBattleUnit":
+            return self.heal_battle_unit(data)
+        if cmd=="healLastBattleUnit":
+            kind=data.get("unitType")
+            untreated=self.profile.get("last_pve",{}).get("untreated",{})
+            if not isinstance(kind,str) or not untreated.get(kind) or self.care.injured.get(kind,0)<=0:
+                return False
+            cost=ceil(self.troops[kind]["size"]*self.currency_rules["healCostPerSize"])
+            if not self.spend({"currency":cost}):return False
+            self.care.admit_patient(kind,"last_pve")
+            self.units[kind]=self.units.get(kind,0)+1
+            return True
+        if cmd=="assignHauler":
+            raw=data.get("haulerId")
+            if type(raw) not in (str,int) or not str(raw).isdecimal():return False
+            hauler=self.entities.get(str(raw),{}).get("c",{}).get("Hauler")
+            dest=data.get("depotId")
+            if hauler is None or type(dest) not in (str,int) or not str(dest).isdecimal():return False
+            old=str(hauler.get("depotEntityId") or 0)
+            key=str(dest)
+            if old==key:return True
+            new_entity=self.entities.get(key,{})
+            depot=new_entity.get("c",{}).get("Depot")
+            if key!="0":
+                cfg=self.compositions.get(new_entity.get("type"),{}).get("componentConfigs",{}).get("Depot",{})
+                if (depot is None or not new_entity["c"].get("Construction",{}).get("isCollected",True)
+                        or len(depot.get("haulerEntityIds",[]))>=cfg.get("maxHaulers",0)):return False
+            previous=self.entities.get(old,{}).get("c",{}).get("Depot")
+            if previous is not None:
+                previous["haulerEntityIds"]=[v for v in previous.get("haulerEntityIds",[]) if str(v)!=str(raw)]
+            if key!="0":
+                roster=depot.setdefault("haulerEntityIds",[])
+                if not any(str(v)==str(raw) for v in roster):roster.append(int(raw))
+            hauler["depotEntityId"]=int(key)
+            return True
+        if cmd in ("purchaseResourcesForItem","purchaseEnergy"):
+            if cmd=="purchaseEnergy":
+                current=self.player["resources"]["wealth"]["resources"].get("pvp_energy",0)
+                capacity=self.player["resources"]["resourceCapacity"].get("pvp_energy",0)
+                quantity=data.get("amount")
+                if type(quantity) is not int or quantity<=0 or current>=capacity:return False
+                requested={"pvp_energy":min(capacity-current,quantity)}
+            else:
+                requested=data.get("purchases")
+                if not isinstance(requested,dict) or not requested:return False
+            price=0
+            amount={"resources":{}}
+            for resource,qty in requested.items():
+                if type(qty) is not int or not 0<qty<=2**31-1:return False
+                cost=self.missing_resource_price(resource,qty)
+                if cost is None:return False
+                price+=cost
+                if resource=="money":amount["money"]=qty
+                else:amount["resources"][resource]=qty
+            if not self.spend({"currency":price}):return False
+            self.wallet(amount)
+            return True
+        if cmd=="retireGarrisonUnit":
+            key=str(data.get("garrisonId",""))
+            kind=data.get("unitName")
+            old=self.care.garrisons.get(key,[])
+            if kind not in old or self.units.get(kind,0)<=0:return False
+            remaining=list(old)
+            remaining.remove(kind)
+            if not self.care.garrison({"id":key,"preOrder":old,"postOrder":remaining}):return False
+            self.units[kind]-=1
+            return True
         if cmd=="swapBuilding":
             return self.swap_building(data)
         if cmd in ("researchAbility","collectAbilityResearch","hurryAbilityResearch","assignUnitAbility"):
@@ -947,6 +1225,8 @@ class Progress:
                         storage_limited=True)
             old["resourcesUpdatedAt"] = stamp
             return True
+        if cmd not in ENTITY_ACTIONS:
+            return None
         key = str(data.get("id", ""))
         entity = self.entities.get(key)
         if not entity:
@@ -954,7 +1234,8 @@ class Progress:
         comps, kind = entity["c"], entity["type"]
         cfg = self.compositions[kind]["componentConfigs"]
         if (not comps.get("Construction", {}).get("isCollected", True) and cmd in
-                ("toggleBuilding", "collectTaxes", "repairDefenseStructure", "collectRepairDefenseStructure")):
+                ("toggleBuilding", "collectTaxes", "repairDefenseStructure", "collectRepairDefenseStructure",
+                 "hurryRepairDefenseStructure","setShieldStatus","hurryShield")):
             return False
         if cmd == "collectConstructionWithMods":
             built = comps.get("Construction")
@@ -1008,7 +1289,7 @@ class Progress:
             del self.entities[key]
             self.objective_event("BuildingRemoved", kind)
         elif cmd in ("startProject2", "startJob", "collectProject", "collectJob", "hurryJobProduction", "hurryProjectProduction"):
-            return self.activity(cmd, data, entity)
+            return self.activity(cmd, data, entity, work_rate)
         elif cmd == "collectTaxes":
             taxes = comps.get("Taxes")
             collected = data.get("collectedAt")
@@ -1033,11 +1314,40 @@ class Progress:
             new = minimum if old == full else full
             workers.update(currentWorkers=new,toggleAt=stamp)
             self.player["population"]["allocatedPopulation"]=max(0,self.player["population"].get("allocatedPopulation",0)+new-old)
-        elif cmd in ("repairDefenseStructure","collectRepairDefenseStructure") and "DefenseStructure" in cfg:
+        elif cmd in ("setShieldStatus","hurryShield") and "ShieldGenerator" in cfg:
+            shield=comps["ShieldGenerator"]
+            stamp=now_ms()
+            enabled=data.get("status") if cmd=="setShieldStatus" else True
+            if type(enabled) not in (bool,int) or enabled not in (0,1):
+                return False
+            if bool(shield.get("on",True))==bool(enabled):
+                return cmd=="setShieldStatus"
+            remaining=shield.get("lastTurnedOffAt",0)+cfg["ShieldGenerator"]["cooldown"]*1000-stamp
+            if enabled and remaining>0:
+                step=self.currency_rules["hurrySecPerCost"]*1000
+                price=(remaining+step-1)//step
+                if cmd!="hurryShield" or data.get("currency")!=price or not self.spend({"currency":price}):
+                    return False
+            elif cmd=="hurryShield":
+                return False
+            shield.update(on=bool(enabled),lastTurnedOffAt=0 if enabled else stamp)
+        elif cmd in ("repairDefenseStructure","collectRepairDefenseStructure","hurryRepairDefenseStructure") and "DefenseStructure" in cfg:
             state = comps.setdefault("DefenseStructure",{"_t":"DefenseStructure"})
+            stamp=now_ms()
+            duration=cfg["DefenseStructure"].get("repairTime",0)*1000
             if cmd=="repairDefenseStructure":
-                state.update(state="repairing",startRepairAt=data.get("startRepairAt",now_ms()))
+                if state.get("state")!="damaged":return False
+                state.update(state="repairing",startRepairAt=stamp)
+            elif state.get("state")!="repairing":
+                return False
+            elif cmd=="hurryRepairDefenseStructure":
+                price=data.get("currency")
+                if (state["startRepairAt"]+duration<=stamp or type(price) is not int or price<=0
+                        or not self.spend({"currency":price})):
+                    return False
+                state["startRepairAt"]=stamp-duration
             else:
+                if state["startRepairAt"]+duration>stamp:return False
                 state.update(state="normal",startRepairAt=0)
         elif cmd in ("startBuildingUpgrade", "collectBuildingUpgrade","hurryBuildingUpgrade"):
             upgrade = comps.get("BuildingUpgrade")

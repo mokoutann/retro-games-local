@@ -177,13 +177,29 @@ def troop_information(data):
         move("51 52",48)
         grow("51",16,40)
         move("52",y=45)
+    # TopTab is 480x50 at logical resolution. Aspect-fit leaves 32 empty
+    # points on either side of the enlarged panel, underneath the back button.
+    nodes["103"]["contentMode"] = 0
     # Fit the caption, native textured bar, and sub-bar on separate rows.
     nodes["165"].update(frameOrigin={"x":26,"y":-3},frameSize={"x":119,"y":16})
     nodes["168"]["frameOrigin"]["y"] = 14
     nodes["236"].update(frameOrigin={"x":-1,"y":0},frameSize={"x":124,"y":13})
     nodes["259"]["frameOrigin"]["y"] = 30
     for key in ("168","260"):
-        nodes[key].update(backgroundColor={"a":0,"r":0,"g":0,"b":0},opaqueForDevice=0)
+        nodes[key].update(backgroundColor={"a":1,"r":0.29,"g":0.28,"b":0.22})
+    return json.dumps(layout,separators=(",",":")).encode("ascii")
+
+
+def resource_count_label(data):
+    layout = json.loads(data)
+    root = layout["rootObjects"][0]
+    outlets = {r["name"]:r["toId"] for r in layout["connectionRecords"] if r["connectionType"] == 0}
+    nodes = {n["_xibObjectId"]:n for n in root["children"]}
+    label, icon = nodes[outlets["costLabel"]], nodes[outlets["iconView"]]
+    left = icon["frameOrigin"]["x"] + icon["frameSize"]["x"] + 1
+    label.update(frameOrigin={"x":left,"y":0}, frameSize={"x":root["frameSize"]["x"]-left,"y":root["frameSize"]["y"]},
+                 textAlignment=0, adjustsFontSizeToFitWidth=1)
+    label["font"]["size"] = 12
     return json.dumps(layout,separators=(",",":")).encode("ascii")
 
 
@@ -247,10 +263,11 @@ def install(commander=None, client=None):
         original = backup/filename if (backup/filename).is_file() else assets/filename
         if original.is_file():
             replace(filename,enemy_caption(original.read_bytes()))
-    filename="TroopInfoView_newStats-xib.json"
-    original=backup/filename if (backup/filename).is_file() else assets/filename
-    if original.is_file():
-        replace(filename,troop_information(original.read_bytes()))
+    for filename, edit in (("TroopInfoView_newStats-xib.json",troop_information),
+                           ("ContextMenuItemResource-xib.json",resource_count_label)):
+        original=backup/filename if (backup/filename).is_file() else assets/filename
+        if original.is_file():
+            replace(filename,edit(original.read_bytes()))
     for path in assets.glob("CoOpBossRewardPreviewView*xib.json"):
         original=backup/path.name if (backup/path.name).is_file() else path
         layout=json.loads(original.read_bytes())

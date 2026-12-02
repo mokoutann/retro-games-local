@@ -132,6 +132,36 @@ class CivilianJobTests(unittest.TestCase):
         self.assertEqual(self.send("collectJob", id=81111)["status"], "success")
         self.assertNotIn("currentJob",state)
 
+    def test_collect_job_pays_only_the_unquoted_xp_boost(self):
+        for i,(already_quoted,activate_later) in enumerate(((False,False),(True,False),(False,True))):
+            with self.subTest(quoted=already_quoted,later=activate_later):
+                p = self.game.progress
+                key = str(83000+i)
+                p.entities[key] = {"type":"comp_civJob_farm","c":{"Job":{}}}
+                p.wallet({"money":1000})
+                p.services.boosts.clear()
+                boost = {"id":"test","exclusionId":"xp","multipliers":{"xp":200},"expiresAt":server.now_ms()+86400000}
+                if not activate_later:
+                    p.services.boosts["xp"] = boost
+                quote = 200 if already_quoted else 100
+                rewards = {"totalRewards":{"XP":quote//10}, "multipliers":{"promos":{"xp":quote}}}
+                start = self.send("startJob",id=key,jobId="job_farm_10",createdAt=1,rewards=rewards)
+                self.assertEqual(start["status"],"success")
+                if activate_later:
+                    p.services.boosts["xp"] = boost
+                self.game.save()
+                self.reopen()
+                base = self.game.progress.player["experience"]["exp"]
+                self.serial += 1
+                request = dict(cmd="collectJob",req=self.serial,ses="civilian-test",to="game",data={"id":key})
+                frames = self.channel.exchange(self.game,request)
+                self.assertEqual(self.game.progress.player["experience"]["exp"],base+20)
+                self.assertEqual([f["data"]["bundle"]["XP"] for f in frames if f["cmd"]=="bundleAwarded"],
+                                 [] if already_quoted else [10])
+                self.reopen()
+                self.assertFalse(any(f["cmd"]=="bundleAwarded" for f in self.channel.exchange(self.game,request)))
+                self.assertEqual(self.game.progress.player["experience"]["exp"],base+20)
+
     def test_authored_turn_in_with_decimal_text_matches_inventory(self):
         mid = "p02_WOLFHUNT_070_ResourceTurnIn"
         p = self.game.progress
@@ -139,12 +169,15 @@ class CivilianJobTests(unittest.TestCase):
         wealth.update(steel=5999, concrete=8000)
         self.assertEqual(self.send("startMission",missionId=mid)["status"], "success")
         self.assertFalse(self.send("turnInCost",missionId=mid,prereqId="0")["success"])
+        self.assertFalse(self.send("completeMission",missionId=mid)["success"])
         self.assertEqual(wealth["steel"],5999)
         wealth["steel"] += 1
         self.assertEqual(self.send("turnInCost",missionId=mid,prereqId="0")["status"], "success")
         self.reopen()
         self.assertFalse(self.send("turnInCost",missionId=mid,prereqId="0")["success"])
+        self.assertFalse(self.send("completeMission",missionId=mid)["success"])
         self.assertEqual(self.send("turnInCost",missionId=mid,prereqId="1")["status"], "success")
         self.reopen()
         wealth = self.game.progress.player["resources"]["wealth"]["resources"]
         self.assertEqual((wealth["steel"],wealth["concrete"]),(0,0))
+        self.assertEqual(self.send("completeMission",missionId=mid)["status"],"success")

@@ -12,10 +12,11 @@ import socketserver
 import select
 import threading
 import time
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 import uuid
 from collections import OrderedDict
 from progression import Progress, now_ms, stale_battle
+import secret_vault
 from boss_assets import NATIVE, canonical_id, project_cards, stock_templates, with_history
 from local_account import LocalAccount
 from local_services import NANOPOD_AMOUNTS, PRIMARY_POD_SKU
@@ -31,10 +32,24 @@ URL = f"http://{HOST}:{HTTP_PORT}"
 NATIVE_ACCOUNT_COMMANDS = frozenset({"registerNewAccount", "getAccountInfo", "accountInfo",
                                      "getDeviceAccounts2", "loginAccount", "associateAccount"})
 LOGIN_SETUP_COMMANDS = frozenset({"getSessionConfig2", "getPrimarySku", "getNewsUrls", "getInAppProducts2"})
+SOCIAL_EVENT_ORDERS = frozenset({"sendConversationMessage","mysteryBoxPick","assistBuilding",
+                                 "acceptAssistance","rejectAssistance","collect","collectReward","collectLootRewards",
+                                 "collectOccupyRewards","withdrawOccupiedArmy","hurryWithdraw","disbandArmy","hurryCoolDown","healArmyUnit",
+                                 "acceptFriendAssist","rejectHelpWithBattle"})
 BATTLE_REQUESTS = frozenset({"startBattleOnArmy", "startBattleWithLootables",
                             "startCoopBossEventEncounter", "advanceBattle", "cancelBattle"})
-PRODUCTION_REQUESTS = frozenset({"startJob", "collectJob", "hurryJobProduction", "startProject2",
-                                 "collectProject", "hurryProjectProduction", "turnInCost"})
+SAVED_ACTION_REQUESTS = frozenset({"startJob", "collectJob", "hurryJobProduction", "startProject2",
+                                 "collectProject", "hurryProjectProduction", "turnInCost",
+                                 "createBuildingWithMods","createResourceBuildingWithMods","createLandExpansionWithMods",
+                                 "collectConstructionWithMods","hurryConstruction","startBuildingUpgrade",
+                                 "collectBuildingUpgrade","hurryBuildingUpgrade","assignHaulers",
+                                 "moveBuildingWithMods","sellBuildingWithMods","sellResourceBuildingWithMods",
+                                 "toggleBuilding","setGarrisonUnits","repairDefenseStructure","collectRepairDefenseStructure",
+                                 "hurryRepairDefenseStructure","purchaseEnergy","purchaseResourcesForItem","retireGarrisonUnit",
+                                 "healBattleUnit","healLastBattleUnit","healGarrisonUnit","healPvPUnit","forceReloadAmmo","setShieldStatus","hurryShield",
+                                 "researchAbility","hurryAbilityResearch","collectAbilityResearch","assignUnitAbility",
+                                 "unitLeveLUp","unitLevelUp","hurryUnitLevelUp","collectUnitLevelUp",
+                                 "purchaseGold","purchaseRewardMultiplier","assignHauler"})
 HEALING_REQUESTS = frozenset({"startHealing","removeQueuedHealing","hurryHealing","collectHealedUnits"})
 TRANSFORMATION_REQUESTS = frozenset({"startTransformation","hurryTransformation","collectTransformation"})
 LAYOUTS = {"LandLayout_1", "LandLayout_2", "LandLayout_3", "npc_3"}
@@ -64,6 +79,32 @@ def read_json(path):
 
 def manifest_bytes():
     return packed_manifest((ASSETS/"z2manifest.json").stat().st_mtime_ns, (ASSETS/NATIVE).stat().st_mtime_ns)
+
+
+@lru_cache(maxsize=16384)
+def asset_digest(path,modified,size):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream,"sha1").hexdigest()
+
+
+def validate_assets(payload):
+    requested=payload.get("fileToSha1")
+    if not isinstance(requested,dict):
+        return {"success":False,"error":"缺少待校验的资源清单。"}
+    changes={}
+    missing={}
+    for name,remote_sha in requested.items():
+        if not isinstance(name,str) or not name or name.startswith(("/","\\")) or any(part in ("",".","..") for part in name.split("/")) or any(ch in name for ch in ("\\",":","\0")):
+            return {"success":False,"error":"资源文件名无效。"}
+        path=(ASSETS/name).resolve()
+        if not path.is_relative_to(ASSETS) or not path.is_file():
+            missing[name]=True
+            continue
+        stat=path.stat()
+        sha=asset_digest(path,stat.st_mtime_ns,stat.st_size)
+        if not isinstance(remote_sha,str) or sha!=remote_sha.lower():
+            changes[name]={"url":URL+"/"+quote(name,safe="/"),"sha":sha,"sha1":sha,"size":stat.st_size}
+    return {"data":changes,"files":changes,"valid":not (changes or missing),"missingFiles":missing}
 
 
 @lru_cache(maxsize=1)
@@ -131,6 +172,17 @@ class LocalGame:
 
     def save(self):
         self.progress.objective_event("SavedState", None)
+        if self.realm:
+            for event in self.progress.services.events.values():
+                if (event.get("competitionScore") or event.get("competitionPlayed")) and "competitionGuild" not in event:
+                    gid=self.realm.membership(self.profile["player_id"])
+                    event["competitionGuild"]=str(gid) if gid else ""
+                    row=self.realm.one("SELECT name FROM guilds WHERE id=?",gid) if gid else None
+                    event["competitionGuildName"]=row["name"] if row else ""
+                    count=self.realm.one("SELECT count(*) AS n FROM members WHERE guild=?",gid)["n"]
+                    config=self.progress.services.competitions.get(event.get("rankConfig"),{})
+                    event["competitionWeight"]=next((v["percent"] for v in config.get("guildWeights",())
+                        if v["countMin"]<=count<=v["countMax"]),100)
         tmp = self.path.with_suffix(".tmp")
         with tmp.open("w", encoding="utf-8") as file:
             json.dump(self.profile, file, ensure_ascii=False, separators=(",", ":"))
@@ -147,9 +199,10 @@ class LocalGame:
         return {"_t": "JujuUser", "uuid": player_id, "username": name,
                 "isCurrentUser": True, "hasCurrentGame": True, "isGuest": not self.account.status()["signedIn"],
                 "password": "", "Z2Points": 0, "facebookId": "", "gameCenterId": "",
-                "registrationSource": "steam", "canMail": False, "canInvite": False,
+                "registrationSource": "steam", "canMail": self.realm is not None, "canInvite": False,
                 "iconURL": icon, "iconUrl": icon, "statusMessage": message, "message": message,
-                "usersBadgeCount": 0, "totalBadges": 0,
+                "usersBadgeCount": sum(n>=100 for n in self.profile.get("badges",{}).values()),
+                "totalBadges":len(self.profile.get("badges",{})),
                 "friendOption": 0, "lastActiveGame": GAME_TITLE,
                 "playerInfo": {"_t": "PlayerInfo", "Id": player_id, "username": name,
                                "level": exp["level"], "type": 0, "iconUrl": icon, "currentExperience": exp["exp"],
@@ -158,6 +211,30 @@ class LocalGame:
 
     def portrait_url(self):
         return player_icon_url(self.profile)
+
+    def badges(self, cmd, data):
+        target = self
+        if cmd == "awardToUser2":
+            alias, percent = data.get("alias"), data.get("percentComplete")
+            if (not isinstance(alias,str) or not 0<len(alias)<=160 or type(percent) not in (int,float)
+                    or not 0<=percent<=100):
+                return {"success":False,"msg":"徽章或进度无效"}
+            badges=self.profile.setdefault("badges",{})
+            old=badges.get(alias,0)
+            if percent>old:
+                badges[alias]=percent
+                self.save()
+            return {"success":True,"alias":alias,"percentComplete":max(old,percent)}
+        pid=data.get("uuid")
+        if pid and pid!=self.profile["player_id"]:
+            if not isinstance(pid,str) or not self.realm or not self.realm.name(pid):
+                return {"success":False,"msg":"玩家不存在"}
+            target=self.realm.player(pid)
+        badges=target.profile.get("badges",{})
+        return {"count":sum(v>=100 for v in badges.values()),"badges":[
+            {"alias":key,"name":key,"desc":"","points":0,"percentComplete":v,"completedSteps":v,
+             "totalSteps":100,"userHasBadge":v>=100,"jujuPoints":0,"requirement":key,
+             "iconUrl":URL+"/bnLogo_en@2x.png"} for key,v in sorted(badges.items())]}
 
     def community_home(self, cmd, data):
         if cmd == "getUserIcons":
@@ -194,7 +271,8 @@ class LocalGame:
                     "z2Points": 0, "gameInfo": player, "lastActiveGame": GAME_TITLE}
         game = {"title": GAME_TITLE, "iconUrl": URL + "/bnLogo_en@2x.png", "largeIconUrl": URL + "/bnLogo_en@2x.png",
                 "skus": [{"appId": STEAM_BUNDLE, "platform": "SteamWindows"}], "players": [player],
-                "numBadges": 0, "totalBadges": 0}
+                "numBadges":sum(n>=100 for n in target.profile.get("badges",{}).values()),
+                "totalBadges":len(target.profile.get("badges",{}))}
         return {"games": [game], "lastActiveGame": GAME_TITLE}
 
     def native_account(self, cmd, payload):
@@ -239,12 +317,24 @@ class LocalGame:
         if action == "register" and self.realm:
             self.realm.require_available_name(name)
         self.account.update(action, name, password)
+        if self.realm and action in ("login","register"):self.realm.reset_defenses_on_login(self.profile["player_id"])
 
     def land(self):
         self.progress.player["serverTime"] = now_ms()
         self.progress.player["tutorialComplete"] = "p01_NEW2INTRO_100_TutorialEnd" in self.progress.missions["completedMissions"]
         self.progress.world["rewardMultipliers"] = {"promoMultipliers":[],
             "rewardMultipliers":self.progress.services.active_boosts(now_ms())}
+        if self.realm:
+            from realm_assistance import home_view
+            from realm_raids import land,loot_view
+            world=home_view(self.realm,self,self.progress.world)
+            zones,withdraws=land(self.realm,self.profile["player_id"])
+            entities=loot_view(self.realm,self,world["player"]["entities"])
+            if zones or withdraws or entities is not world["player"]["entities"]:
+                battle=world["player"]["battle"]
+                return dict(world,player=dict(world["player"],entities=entities,battle=dict(battle,zones=battle["zones"]|zones,
+                                 withdraws=battle.get("withdraws",{})|withdraws)))
+            return world
         return self.progress.world
 
     def mission_layout(self, mission_id):
@@ -302,13 +392,22 @@ class LocalGame:
         self.save()
         return result
 
-    def reply(self, cmd, payload, route="", *, returning_from_battle=False, world_map=None):
+    def record_saved_action(self,order):
+        if order:
+            receipts=self.profile.setdefault("productionReceipts",{})
+            receipts[order]=True
+            if len(receipts)>256:
+                del receipts[next(iter(receipts))]
+
+    def reply(self, cmd, payload, route="", *, returning_from_battle=False, world_map=None, visited_npc=None):
         with self.lock:
             if cmd in NATIVE_ACCOUNT_COMMANDS:
                 return self.native_account(cmd, payload)
             if self.account.locked and not (self.account.uses_game_login and cmd in LOGIN_SETUP_COMMANDS):
                 reason = "请使用已绑定的游戏账号登录" if self.account.uses_game_login else "请在本机指挥部登录"
                 return {"success":False,"status":"error","error":reason,"errors":[["base",reason]]}
+            if self.realm:
+                self.realm.last_seen[self.profile["player_id"]]=time.monotonic()
             if cmd in ("getHomeInfo", "getGameInfoForAccount2", "getUserIcons", "setIconUrl", "setMessage"):
                 return self.community_home(cmd, payload)
             campaign = self.progress.campaign
@@ -317,8 +416,10 @@ class LocalGame:
             order = payload.get("_localOrder") if cmd in BATTLE_REQUESTS else None
             if order and order in self.profile.get("battleReceipts", {}):
                 return self.profile["battleReceipts"][order]
-            production_order = payload.get("_localOrder") if cmd in PRODUCTION_REQUESTS else None
-            if production_order and production_order in self.profile.get("productionReceipts", {}):
+            action_order = payload.get("_localOrder") if cmd in SAVED_ACTION_REQUESTS else None
+            if action_order and action_order in self.profile.get("productionReceipts", {}):
+                if cmd in ("purchaseGold","purchaseRewardMultiplier"):
+                    return {"status":"success","currencyBalances":self.user()["currencyBalances"]}
                 return {"status":"success"}
             if cmd in ("heartbeat", "getAsyncResults", "getWorldMap", "retrieveMyLandPossiblyCompressed",
                        "retrievePlayerLandPossiblyCompressed"):
@@ -341,18 +442,15 @@ class LocalGame:
                 return {"guildChatMessages":feed, "guildChatMessagesCount":len(feed["messages"])}
             if cmd in ("getCurrentPlayerGuild","getNonMemberPlayerGuild"):
                 return services.guild()
-            if cmd=="purchaseRewardMultiplier":
+            if cmd in ("purchaseGold","purchaseRewardMultiplier"):
                 try:
-                    services.buy_boost(payload.get("offerId",""),stamp)
+                    if cmd=="purchaseGold":
+                        services.action({"action":"gold","offer":payload.get("id")},stamp)
+                    else:
+                        services.buy_boost(payload.get("offerId",""),stamp)
                 except ValueError as exc:
                     return {"error":str(exc)}
-                self.save()
-                return {"status":"success","currencyBalances":self.user()["currencyBalances"]}
-            if cmd=="purchaseGold":
-                try:
-                    services.action({"action":"gold","offer":payload.get("id")},stamp)
-                except ValueError as exc:
-                    return {"error":str(exc)}
+                self.record_saved_action(action_order)
                 self.save()
                 return {"status":"success","currencyBalances":self.user()["currencyBalances"]}
             if cmd=="localCheckout":
@@ -365,7 +463,7 @@ class LocalGame:
             if cmd=="getProductPrices":
                 return {"productPrices":{v["identifier"]:v["price"] for v in services.products(URL,stamp)["products"]}}
             if cmd=="getStoreContentPromos":
-                return {"overrideMap":{},"storeSpecialBundle":[]}
+                return services.store_promos(stamp)
             if cmd=="purchaseUnit":
                 kind=payload.get("unitType")
                 order=payload.get("_localOrder") or str(uuid.uuid4())
@@ -402,9 +500,11 @@ class LocalGame:
                 cards = services.boss_menu_cards(stamp)
                 return {"coopBossEventIds":[card["id"] for card in cards], "localBossCards":cards}
             if cmd == "currentEventData" and "bn-mystery-box" in route:
-                # A missing hasEnded flag makes the HUD open a nonexistent event with a nil name.
-                return {"hasEnded": True, "hasParticipated": False, "endTime": 0, "pendingRewards": [],
-                        "pickOptions": {}, "tiersWon": {}, "winnableUnits": {}, "recentWinners": {}}
+                event=secret_vault.active(services,stamp)
+                return secret_vault.contents(services,event,URL)
+            if cmd=="mysteryBoxPick" and "bn-mystery-box" in route:
+                try:return secret_vault.pick(self,payload,stamp,URL,payload.get("_displayedVault"))
+                except ValueError as exc:return {"success":False,"errors":[["base",str(exc)]],"error":str(exc)}
             if cmd == "getEvents" and any(service in route for service in ("bn-invasion", "bn-minigvg")):
                 return {"completedEvents": []}
             if cmd in ("getCoopBossEventStatus","getCoopBossEventEncounter","startCoopBossEventEncounter","collectReward","payForProgress","endCoopBossEvent"):
@@ -471,19 +571,30 @@ class LocalGame:
                     return native_status()
             if cmd == "getWorldMap":
                 name=payload.get("worldMapId") or "WORLD_MAP"
-                if name in campaign.maps and name in campaign.npcs and campaign.visible(name):
-                    self.progress.objective_event("EnterOpponentLand",name)
-                self.progress.objective_event("EnterState", "WorldMap")
-                self.save()
+                if campaign.can_open_map(name):
+                    if name in campaign.npcs and campaign.visible(name):
+                        self.progress.objective_event("EnterOpponentLand",name)
+                    self.progress.objective_event("EnterState", "WorldMap")
+                    self.save()
                 return campaign.map_view(name)
             if cmd == "retrievePlayerLandPossiblyCompressed":
-                npc = str(payload.get("id", "")).rsplit("/", 1)[-1]
+                target = str(payload.get("id", ""))
+                if self.realm and target != self.profile["player_id"] and self.realm.name(target):
+                    try:
+                        land = self.realm.friend_land(self.profile["player_id"], target)
+                    except ValueError as exc:
+                        return {"success":False,"error":str(exc),"errors":[["base",str(exc)]]}
+                    if self.progress.objective_event("EnterState", "OpponentLand"):
+                        self.save()
+                    return {"u":land}
+                npc = target.rsplit("/", 1)[-1]
                 if campaign.visible(npc) and campaign.npcs[npc].get("landLayout"):
                     self.progress.objective_event("EnterOpponentLand", npc)
                     self.progress.objective_event("EnterState", "OpponentLand")
                     self.save()
                     return {"u": campaign.visit(npc,stamp)}
-                return {"u": {}}
+                reason="这个地点尚未解锁或不存在。"
+                return {"u":{},"success":False,"error":reason,"errors":[["base",reason]]}
             if cmd=="assistBuilding":
                 npc=str(payload.get("helpee","")).rsplit("/",1)[-1]
                 result=campaign.assist(npc,str(payload.get("id","")),stamp)
@@ -495,7 +606,21 @@ class LocalGame:
                 result=campaign.raid_preview(npc,payload)
                 if result:
                     self.save()
-                return result
+                    return result
+                return stale_battle("该地点当前不能袭击，请返回地图重新选择。")
+            if cmd=="collectLootRewards":
+                target=str(payload.get("landUserId",""))
+                npc=target.rsplit("/",1)[-1]
+                key=str(payload.get("id",""))
+                if target in (npc,self.profile["player_id"]+"/"+npc) and npc in campaign.npcs:
+                    until=campaign.state.get("looted",{}).get(npc,{}).get(key,0)
+                    if until>stamp:
+                        return {"status":"success","collected":True}
+                    return stale_battle("这座建筑没有本次胜利可领取的战利品。")
+            if cmd=="getBattleState":
+                user=self.user()
+                return self.progress.battle_state(payload,{"id":self.profile["player_id"],"type":"user",
+                    "username":user["username"],"iconUrl":user["iconUrl"],"level":self.progress.player["experience"]["level"]})
             if cmd=="startBattleWithLootables":
                 npc=str(payload.get("enemyId","")).rsplit("/",1)[-1]
                 zone=campaign.state.get("raid",{})
@@ -520,6 +645,11 @@ class LocalGame:
                         "appleAppId":"0", "socialLookupBatchSize":100, "facebookBatchSize":100,
                         "gameCenterFriendsReportTimeInterval":300, "gameCenterFriendsReportBatchSize":100,
                         "userFriendsListLimit":100}
+            if cmd=="createNewPlayer":
+                if self.shared_client or self.profile.get("account"):
+                    return {"success":False,"error":"此存档已经绑定账号，请使用原账号登录。"}
+                # LocalGame creates the guest and saves its UUID before accepting requests.
+                return self.user()
             if cmd == "guestLogin":
                 return self.user()
             if cmd == "retrieveMyLandPossiblyCompressed":
@@ -527,30 +657,28 @@ class LocalGame:
                 if self.progress.objective_event("EnterState", "MyLand") or swapped:
                     self.save()
                 return {"u": self.land()}
-            if cmd == "assignHaulers":
-                try:
-                    changed = self.progress.assign_haulers(payload)
-                except ValueError as exc:
-                    return {"success": False, "error": str(exc)}
-                if changed:
-                    self.save()
-                return {"status": "success"}
             if cmd == "hurryResourceProduction":
                 if not self.progress.hurry_resources(payload):
                     return {"success": False, "error": "无法加速，请核对资源建筑、仓库空间和能量球余额"}
                 self.save()
                 return {"status": "success"}
-            if cmd == "swapLand" and payload.get("landLayout") == self.mission_layout(LAND_SETUP):
-                if self.prepare_tutorial_home(returning_from_battle=True):
+            if cmd == "swapLand":
+                target = payload.get("landLayout")
+                if target == self.mission_layout(LAND_SETUP) and self.prepare_tutorial_home(returning_from_battle=True):
                     self.save()
-                return {"status":"success"}
-            if cmd == "swapLand" and payload.get("landLayout") == self.profile["layout"]:
-                return {"status":"success"}
+                if target == self.profile["layout"]:
+                    return {"status":"success"}
+                reason = "当前剧情尚未切换到请求的基地地图"
+                return {"success":False,"status":"error","error":reason,"errors":[["base",reason]]}
             if cmd in ("getArmyView", "getArmyFromServer"):
+                from realm_raids import armies
                 care = self.progress.care
                 return {"units": {k: {"available": care.available(k), "total": n} for k, n in self.progress.units.items()},
-                        "garrisons": {key: {"units": [{"unitName": k, "status": "normal"} for k in roster]}
-                                      for key,roster in care.garrisons.items()}, "armies": [], "hasExtraUnits": False,
+                          "garrisons": {key: {"units": [{"unitName": k, "status": "normal"} for k in roster]+[
+                              {"unitName":k,"status":"injured"} for k,n in self.profile.get("injuryOrigins",{}).get("garrison/"+key,{}).items()
+                              for _ in range(n)]}
+                                        for key,roster in care.garrisons.items()},
+                        "armies":armies(self.realm,self.profile["player_id"]) if self.realm else [],"hasExtraUnits":False,
                         "customization": {"map": {k: self.progress.unit_customization(k) for k, n in
                                                   self.progress.units.items() if n and k in self.progress.troops},
                                           **({"abResearch": self.profile["research"]} if self.profile.get("research") else {}),
@@ -612,55 +740,95 @@ class LocalGame:
                         return {"status":"error","success":False,"error":"该任务属于另一条开场教学。"}
                     if not self.progress.mutate(cmd, payload):
                         return {"status":"error","success":False,"error":"当前等级或活动未满足此限时任务的接取条件"}
-                    if world_map and not was_active and mid in self.progress.missions["activeMissions"]:
-                        self.progress.objective_event("EnterOpponentLand", world_map, mission_id=mid)
-                        self.progress.objective_event("EnterState", "WorldMap", mission_id=mid)
+                    if (world_map or visited_npc) and not was_active and mid in self.progress.missions["activeMissions"]:
+                        self.progress.objective_event("EnterOpponentLand", visited_npc or world_map, mission_id=mid)
+                        self.progress.objective_event("EnterState", "OpponentLand" if visited_npc else "WorldMap", mission_id=mid)
                     self.save()
                     return {"status": "success", "mission": mission, "data": mission}
-            if self.progress.mutate(cmd, payload):
-                if production_order:
-                    receipts = self.profile.setdefault("productionReceipts", {})
-                    receipts[production_order] = True
-                    if len(receipts) > 256:
-                        del receipts[next(iter(receipts))]
+            if cmd == "assignHaulers":
+                try:
+                    changed = self.progress.assign_haulers(payload)
+                except ValueError as exc:
+                    return {"success": False, "error": str(exc)}
+                if not changed and not action_order:
+                    return {"status":"success"}
+                changed = True
+            elif cmd=="startProject2" and self.realm:
+                from realm_raids import work_rate
+                rate=work_rate(self.realm,self,payload.get("id"))
+                changed=self.progress.mutate(cmd,payload,work_rate=rate)
+            else:
+                changed = self.progress.mutate(cmd, payload)
+            if changed:
+                self.record_saved_action(action_order)
                 self.save()
+                if cmd == "collectJob" and isinstance(changed,dict):
+                    return {"status":"success",**changed}
                 return {"status": "success"}
             if cmd == "scheduleMission" and payload.get("missionId") in self.progress.definitions:
                 return {"status":"error","success":False,"error":"当前等级或活动未满足此限时任务的接取条件"}
             if cmd in ("completeMission", "syncStep"):
                 reason = "任务目标尚未完成，无法领奖。" if cmd == "completeMission" else "这个任务步骤无效。"
                 return {"status":"error","success":False,"error":reason,"errors":[["base",reason]]}
+            if changed is False:
+                reason = "当前目标或存档状态不满足操作条件（" + cmd + "）"
+                return {"success":False,"status":"error","error":reason,"errors":[["base",reason]]}
             if cmd in ("validateFiles3", "validateOnDemandFiles"):
-                return {"status": "success", "valid": True, "missingFiles": {}, "files": {}}
+                return validate_assets(payload)
             if cmd == "getInAppProducts2":
                 return services.products(URL, stamp)
             if cmd in ("getPromoPopupInfo","getPromoPopupForProductId"):
-                return {"popupMode":"None","dialogParams":{}}
+                if cmd=="getPromoPopupInfo" and route not in ("bn-promo","promo"):
+                    return {"popupMode":"None","dialogParams":{}}
+                result=services.promo_popup(payload.get("productId","") if cmd=="getPromoPopupForProductId" else None, URL,stamp)
+                if cmd=="getPromoPopupInfo" and result["popupMode"]=="Server":self.save()
+                return result
             if cmd.lower() == "gettapjoyidandsecret":
                 return {"status":"success", "tapjoyId":"offline", "tapjoySecret":"offline"}
             if cmd == "getPrimarySku":
                 return {"primarySku":PRIMARY_POD_SKU,"sku":PRIMARY_POD_SKU}
             if cmd == "getNewsUrls":
-                return {"urls":URL + "/", "manifest":URL + "/"}
-            if cmd in ("getUnreadCount", "getGameBadgesForUserAndApplication2"):
-                return {"count":0, "badges":[]}
+                return {"community":URL+"/news/community/"}
+            if cmd in ("getGameBadgesForUserAndApplication2","awardToUser2"):
+                return self.badges(cmd,payload)
+            if cmd=="getUnreadCount" and not self.realm:
+                return {"unreadCount":0,"count":0}
             if cmd == "heartbeat":
                 return {"serverTime":int(time.time()*1000)}
+            if cmd == "getAsyncResults" and not self.realm:
+                return {"results":[]}
+            if cmd == "reconnect" and route == "rcpn":
+                return {"status":"success"}
             if cmd in ("connect", "logEvent", "userLaunchedApp", "userConnectedNotification"):
                 return {"status":"success"}
-            if cmd.startswith(("get", "find", "retrieve")):
-                return {}
             logging.warning("Unapplied game command %s on %s", cmd, route)
-            return {"success": False, "status": "error", "error": "本机服务未执行此操作"}
+            reason = "本机服务未执行此操作（" + cmd + "）"
+            return {"success": False, "status": "error", "error": reason, "errors":[["base",reason]]}
 
 
 class Discovery(BaseHTTPRequestHandler):
+    def news_items(self):
+        game=self.server.game
+        with game.lock:
+            return game.realm.news(now_ms()) if game.realm else []
+
     def log_message(self, *_):
         pass
 
     def do_GET(self):
         path = unquote(urlsplit(self.path).path)
         logging.info("HTTP %s", path[:200])
+        if path=="/promo-details":
+            from html import escape
+            query=parse_qs(urlsplit(self.path).query)
+            title,contents,price=(escape(query.get(k,[""])[0][:2000]) for k in ("title","contents","price"))
+            body=(f'<!doctype html><meta charset="utf-8"><h2>{title}</h2><p>{contents}</p><p>{price}</p>').encode()
+            self.send_response(200)
+            self.send_header("Content-Type","text/html; charset=utf-8")
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path.startswith("/local/"):
             if self.headers.get("Host") != f"{HOST}:{self.server.server_port}":
                 self.send_error(403)
@@ -742,6 +910,15 @@ class Discovery(BaseHTTPRequestHandler):
                 self.send_error(404)
                 return
             body, mime = (PORTRAIT_DIR / name).read_bytes(), "image/png"
+        elif path.startswith("/news/community/") and Path(path).name=="manifest.json":
+            try:items=self.news_items()
+            except (ValueError,OSError):
+                self.send_error(503);return
+            articles=[]
+            for item in items:
+                url=f"http://{HOST}:{self.server.server_port}/promo-details?"+urlencode({"title":item["title"],"contents":item["contents"],"price":""})
+                articles.append({**item,"URL":url,"url":url})
+            body,mime=json.dumps({"articles":articles},ensure_ascii=False).encode(),"application/json"
         elif Path(path).name == "manifest.json":
             body, mime = manifest_bytes(), "application/json"
         else:
@@ -821,15 +998,19 @@ class GameChannel:
         self.announced = set()
         self.visible_zones = set()
         self.world_map = None
+        self.visited_npc = None
         self.recent = OrderedDict()
         self.previous_balance = None
         self.connection_id = str(uuid.uuid4())
+        self.defense_login = None
+        self.displayed_vault = None
         self.in_opening_battle = False
         self.serial = 0
 
     def exchange(self, game, message):
         frames = []
         refund = None
+        extra_xp = 0
         data = json.dumps(message,separators=(",",":")).encode()
         cmd = message.get("cmd", "")
         logging.info("GAME %s", cmd)
@@ -838,8 +1019,9 @@ class GameChannel:
                     "collect", "transaction", "action", "battle", "expansion", "simulation", "project",
                     "syncstep", "taxes", "construction", "upgrade", "encounter", "combat", "turnin", "unit", "hauler", "heal", "payforprogress")):
             logging.info("GAME DATA %s %s", cmd, json.dumps(payload, ensure_ascii=True)[:5000])
-        if (cmd in BATTLE_REQUESTS or cmd in PRODUCTION_REQUESTS or cmd in HEALING_REQUESTS
-                or cmd in TRANSFORMATION_REQUESTS or cmd in ("beginSteamPurchase","purchaseUnit","createBNGuild","donateGoldToGuild","payForProgress")):
+        if (cmd in BATTLE_REQUESTS or cmd in SAVED_ACTION_REQUESTS or cmd in HEALING_REQUESTS
+                or cmd in TRANSFORMATION_REQUESTS or cmd in SOCIAL_EVENT_ORDERS
+                or cmd in ("beginSteamPurchase","purchaseUnit","createBNGuild","donateGoldToGuild","payForProgress","startCombatAgainstPlayer")):
             # A retry of this request on the same session reads its existing local order.
             session=message.get("ses")
             if not session or session=="0":
@@ -848,14 +1030,16 @@ class GameChannel:
             if req not in (None, 0, "", "0"):
                 item = (payload.get("productId") or payload.get("unitType") or payload.get("coopBossEventId")
                         or payload.get("entity") or payload.get("battleId") or payload.get("enemyId"))
-                if cmd in PRODUCTION_REQUESTS or cmd in TRANSFORMATION_REQUESTS or cmd=="collectHealedUnits":
+                if cmd in SAVED_ACTION_REQUESTS or cmd in TRANSFORMATION_REQUESTS or cmd in SOCIAL_EVENT_ORDERS or cmd in ("collectHealedUnits","startCombatAgainstPlayer"):
                     item = json.dumps(payload, sort_keys=True, separators=(",",":"))
                 order=uuid.uuid5(uuid.NAMESPACE_OID, f"{session}/{req}/{cmd}/{item}")
             else:
-                order = (None if cmd in BATTLE_REQUESTS or cmd in PRODUCTION_REQUESTS or cmd in HEALING_REQUESTS
+                order = (None if cmd in BATTLE_REQUESTS or cmd in SAVED_ACTION_REQUESTS or cmd in HEALING_REQUESTS
                          or cmd in TRANSFORMATION_REQUESTS else uuid.uuid4())
             payload={**payload,"_localOrder":str(order) if order else None}
         with game.lock:
+            if cmd=="mysteryBoxPick":
+                payload={**payload,"_displayedVault":self.displayed_vault}
             if game.account.locked:
                 result = game.reply(cmd, payload, str(message.get("to", "")))
                 if not game.account.locked:
@@ -866,18 +1050,26 @@ class GameChannel:
                          "to":message.get("to",""), "data":result}]
             if self.previous_balance is None:
                 self.previous_balance = game.profile["nanopods"]
+            ready_before = set(game.progress.missions["finishedMissions"])
+            was_in_battle = bool(game.profile.get("pve")) or self.in_opening_battle
             replayable = message.get("req") not in (None, 0, "", "0") and cmd.startswith(("start","advance","cancel","collect","hurry",
                 "purchase","beginSteamPurchase","complete","create","turnIn","sendGuild","payForProgress","swap","assign",
                 "moveBuilding","sell","toggle","updateSimulation","scheduleMission","syncStep","donate","tryJoin","leaveGuild","removeQueuedHealing",
                 "reject","kick","promote","demote","changeGuild","setGuild","setIcon","setMessage","addFriend","inviteFriend","blockFriend","removeFriend"))
-            if replayable and data in self.recent:
+            if replayable and data in self.recent and cmd not in ("purchaseGold","purchaseRewardMultiplier"):
                 result = self.recent[data]
             else:
                 # 4.7.1 requests home when leaving the scripted battle, before starting LandSetup.
                 result = game.reply(cmd, payload, str(message.get("to","")),
-                                    returning_from_battle=self.in_opening_battle, world_map=self.world_map)
+                                    returning_from_battle=self.in_opening_battle, world_map=self.world_map,
+                                    visited_npc=self.visited_npc)
+                if cmd=="guestLogin" and game.realm and result.get("uuid") and self.defense_login!=result["uuid"]:
+                    game.realm.reset_defenses_on_login(result["uuid"])
+                    self.defense_login=result["uuid"]
                 if cmd == "removeQueuedHealing":
                     refund = result.pop("localHealRefund", None)
+                if cmd == "collectJob":
+                    extra_xp = result.pop("localExtraJobXP",0)
                 if cmd == "startMission" and payload.get("missionId") == OPENING_BATTLE:
                     self.in_opening_battle = OPENING_BATTLE in game.progress.missions["activeMissions"]
                 elif cmd == "retrieveMyLandPossiblyCompressed":
@@ -889,19 +1081,29 @@ class GameChannel:
                     if len(self.recent)>128:
                         self.recent.popitem(last=False)
             result = deepcopy(result)
+            if cmd=="currentEventData" and "bn-mystery-box" in str(message.get("to","")):
+                event=secret_vault.active(game.progress.services,now_ms())
+                self.displayed_vault=event["id"] if event and not result.get("hasEnded",True) else None
             campaign = game.progress.campaign
             if cmd == "getWorldMap":
+                self.visited_npc = None
                 region = payload.get("worldMapId") or "WORLD_MAP"
-                self.world_map = region if region in campaign.maps else None
+                self.world_map = region if campaign.can_open_map(region) else None
                 self.visible_zones = {key for key in self.visible_zones if not key[0]}
                 if self.world_map:
                     self.visible_zones.update((region,zid) for zid in result.get("encounters",{})
                                               if zid in campaign.zones(region))
             elif cmd in ("retrieveMyLandPossiblyCompressed","retrievePlayerLandPossiblyCompressed"):
                 self.world_map = None
+                self.visited_npc = None
                 self.visible_zones = {key for key in self.visible_zones if not key[0]}
+                if cmd == "retrievePlayerLandPossiblyCompressed" and result.get("u", {}).get("user", {}).get("type") == "npc":
+                    self.visited_npc = str(payload["id"]).rsplit("/", 1)[-1]
+                    self.visible_zones.update((self.visited_npc,zid) for zid in result["u"]["battle"]["zones"])
             zones_by_map = {"":game.progress.zones}
-            if self.world_map and (self.world_map=="WORLD_MAP" or campaign.visible(self.world_map)):
+            if self.visited_npc:
+                zones_by_map[self.visited_npc] = campaign.zones(self.visited_npc)
+            if self.world_map and campaign.can_open_map(self.world_map):
                 zones_by_map[self.world_map] = campaign.zones(self.world_map)
             current_zones = {(region,zid) for region,zones in zones_by_map.items() for zid in zones}
             added = {}
@@ -910,11 +1112,16 @@ class GameChannel:
                          for region,zid in current_zones-self.visible_zones}
             ready = deepcopy(game.progress.missions["finishedMissions"])
             ready_steps = {mid:list(game.progress.definitions[mid]["objectives"]) for mid in ready}
+            in_battle = bool(game.profile.get("pve")) or self.in_opening_battle
         reply = {"req":message.get("req",0), "ses":message.get("ses",""), "cmd":cmd,
                  "to":message.get("to","")}
         self.serial += 1
         reply.update(ack=message.get("req", 0), res=self.serial, data=result)
         frames.append(reply)
+        if extra_xp:
+            self.serial += 1
+            frames.append({"cmd":"bundleAwarded","ack":message.get("req",0),"res":self.serial,
+                           "data":{"bundle":{"amount":{"money":0,"resources":{}},"units":{},"XP":extra_xp}}})
         if refund:
             amount = {"money":refund.get("money", 0), "resources":{k:n for k,n in refund.get("resources", {}).items() if n}}
             if amount["money"] or amount["resources"]:
@@ -923,20 +1130,25 @@ class GameChannel:
                                "data":{"bundle":{"amount":amount,"units":{},"XP":0}}})
         if cmd == "retrieveMyLandPossiblyCompressed":
             self.visible_zones = current_zones
-        if cmd in ("startMission", "heartbeat", "getAsyncResults"):
+        if not in_battle and cmd in ("startMission", "heartbeat", "getAsyncResults"):
             for region,zid in sorted(added):
                 self.serial += 1
-                frames.append({"cmd": "raiderAttacked", "ack": message.get("req", 0),
-                                 "res": self.serial, "data": {"worldMapId": region, "zone": added[region,zid]}})
+                npc_land = region == self.visited_npc
+                frames.append({"cmd": "npcOccupy" if npc_land else "raiderAttacked", "ack": message.get("req", 0),
+                               "res": self.serial, "data": {"npcId" if npc_land else "worldMapId": region,
+                                                           "zone": added[region,zid]}})
                 self.visible_zones.add((region,zid))
-        if cmd in ("heartbeat","getAsyncResults") or cmd == "advanceBattle" and payload.get("done"):
+        if not in_battle and cmd in ("heartbeat","getAsyncResults"):
             for region,zid in sorted(self.visible_zones - current_zones):
                 self.serial += 1
                 frames.append({"cmd": "battleAreaRemoved", "ack": message.get("req", 0),
                                  "res": self.serial, "data": {"id": zid, "worldMapId":region}})
             self.visible_zones.intersection_update(current_zones)
-        if cmd in ("getAsyncResults", "heartbeat", "advanceBattle", "collectProject", "collectJob", "collectTaxes",
-                   "collectConstructionWithMods", "createBuildingWithMods", "startProject2", "startJob"):
+        newly_ready = set(ready) - ready_before
+        if (not in_battle and cmd not in BATTLE_REQUESTS and
+                (cmd in ("getAsyncResults", "heartbeat", "collectProject", "collectJob", "collectTaxes",
+                         "collectConstructionWithMods", "createBuildingWithMods", "startProject2", "startJob")
+                 or (newly_ready and not was_in_battle))):
             finished = set(ready)
             fresh = finished - self.announced
             if fresh:
@@ -950,14 +1162,15 @@ class GameChannel:
                 logging.info("MISSION READY %s", sorted(fresh))
             self.announced = finished
 
-        return frames+self.pushes(game, message.get("req", 0))
+        reconnected = cmd == "reconnect" and message.get("to") == "rcpn" and result.get("status") == "success"
+        return frames+self.pushes(game, message.get("req", 0), force_balance=reconnected)
 
-    def pushes(self,game,ack=None):
+    def pushes(self,game,ack=None,*,force_balance=False):
         with game.lock:
             if game.account.locked:return []
             frames=[]
             balance=game.profile["nanopods"]
-            if self.previous_balance is not None and self.previous_balance != balance:
+            if force_balance or (self.previous_balance is not None and self.previous_balance != balance):
                 self.previous_balance=balance
                 self.serial+=1
                 frame={"cmd":"updateData","res":self.serial,"data":{"currencyBalances":{"GOLD":balance,"CASH":0}}}

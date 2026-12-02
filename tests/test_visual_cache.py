@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import wave
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import chinese
@@ -14,6 +15,27 @@ import solo_server as server
 
 
 class VisualCacheTests(unittest.TestCase):
+    def test_restored_weapons_have_the_matching_playable_steam_recordings(self):
+        units = chinese.with_history("BattleUnits",{})
+        expected = {"veh_tank_mech":["mech_tank_attack1","mech_tank_attack2","mech_tank_attack3"],
+                    "kraken_arm_player":["naval_kraken_arm_slam","naval_kraken_arm_sub"],
+                    "boss_kraken_body_strong":["naval_kraken_head_bite","naval_kraken_head_tar"]}
+        for rank in (40,50,60):
+            expected[f"boss_kraken_arm_{rank}"] = expected["kraken_arm_player"]
+            expected[f"boss_kraken_body_{rank}"] = expected["boss_kraken_body_strong"]
+        recordings = set()
+        for unit, sounds in expected.items():
+            for slot, stem in zip(("primary","secondary","special"),sounds):
+                name = units[unit]["weapons"][slot]["firesound"]
+                self.assertEqual(name,f"unit_{stem}_01_sfx.caf")
+                with wave.open(str(chinese.HISTORY/(name+".wav")),"rb") as clip:
+                    pcm = clip.readframes(clip.getnframes())
+                    self.assertGreater(clip.getframerate(),0)
+                    self.assertTrue(any(pcm))
+                    recordings.add(sha1(pcm).hexdigest())
+                self.assertTrue((chinese.HISTORY/name).read_bytes().endswith(pcm))
+        self.assertEqual(len(recordings),7)
+
     def test_shared_chinese_labels_upgrade_old_layouts_without_covering_art(self):
         def apply(file, edit):
             source = (server.ASSETS/(file+"-xib.json")).read_bytes()
@@ -42,11 +64,17 @@ class VisualCacheTests(unittest.TestCase):
             self.assertGreaterEqual(name["frameOrigin"]["y"],0)
             self.assertLessEqual(name["frameOrigin"]["y"]+name["frameSize"]["y"],level["frameOrigin"]["y"])
         nodes = apply("TroopInfoView_newStats",chinese.troop_information)
+        self.assertEqual(nodes["103"]["contentMode"],0)
         for key in ("168","260"):
-            self.assertEqual(nodes[key]["backgroundColor"]["a"],0)
+            self.assertEqual(nodes[key]["backgroundColor"]["a"],1)
         self.assertLessEqual(nodes["165"]["frameOrigin"]["y"]+nodes["165"]["frameSize"]["y"],
                              nodes["168"]["frameOrigin"]["y"])
         self.assertEqual(nodes["264"]["imageResourceName"],"BN_ProgBarStandardBar.png")
+        nodes = apply("ContextMenuItemResource",chinese.resource_count_label)
+        label, icon = nodes["5"], nodes["6"]
+        self.assertLess(icon["frameOrigin"]["x"]+icon["frameSize"]["x"],label["frameOrigin"]["x"])
+        self.assertEqual(label["textAlignment"],0)
+        self.assertEqual(label["frameOrigin"]["x"]+label["frameSize"]["x"],nodes["4"]["frameSize"]["x"])
 
     def test_launch_repairs_original_and_modified_cache_entries_without_creating_other_copies(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

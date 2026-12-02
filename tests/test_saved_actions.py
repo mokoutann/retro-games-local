@@ -12,6 +12,214 @@ from realm import Realm
 
 
 class SavedActionsTests(unittest.TestCase):
+    def test_private_mail_unread_read_delete_and_badges(self):
+        a=self.game.profile["player_id"]
+        b=self.register("私信收件人")
+        c=self.register("其他指挥官")
+        def send(req):return self.call("sendConversationMessage",recipientUuid=b,content="收到请回复",route="chat",req=req)
+        self.assertTrue(send(1)["success"])
+        self.restart()
+        self.assertTrue(send(1)["success"])
+        self.assertEqual(self.call("getUnreadCount",pid=b,route="chat")["unreadCount"],1)
+        self.assertEqual(self.call("getUnreadCount",pid=c,route="chat")["unreadCount"],0)
+        summary=self.call("getConversationSummary",pid=b,route="chat")["listOfConversationSummaries"]
+        self.assertEqual([(r["uuid"],r["unread"]) for r in summary],[(a,1)])
+        view=self.call("getConversationMessages",pid=b,withUuid=a)["conversationMessages"]
+        self.assertEqual([x["m"] for x in view["messages"]],["收到请回复"])
+        end=view["lastMessageId"]
+        self.assertEqual(self.call("markAsReadUntil",pid=b,recipientUuid=a,readMessageId=end)["unreadCount"],0)
+        self.call("markAsDeletedUntil",pid=b,recipientUuid=a,deletedMessageId=end)
+        self.assertFalse(self.call("getConversationSummary",pid=b)["listOfConversationSummaries"])
+        self.assertTrue(self.call("getConversationSummary")["listOfConversationSummaries"])
+        self.call("awardToUser2",pid=b,alias="first",percentComplete=100)
+        self.call("awardToUser2",pid=b,alias="first",percentComplete=50)
+        self.restart()
+        badges=self.call("getGameBadgesForUserAndApplication2",uuid=b)
+        self.assertTrue(badges["badges"][0]["userHasBadge"])
+        self.assertEqual(badges["count"],1)
+        self.assertEqual(self.call("getGameInfoForAccount2",uuid=b)["games"][0]["numBadges"],1)
+
+    def test_friend_help_survives_restart_and_pays_each_participant_once(self):
+        a=self.game.profile["player_id"]
+        b=self.register("协助访客")
+        self.call("inviteFriend",uuid=b)
+        self.call("addFriend",pid=b,uuid=a)
+        key="73001"
+        p=self.game.progress
+        p.entities[key]={"type":"comp_resMine_stone","c":{"Placeable":{"x":1,"y":2,"flip":0},
+                         "Construction":{"isCollected":True},"RequireWorkers":{"currentWorkers":1}}}
+        self.game.save()
+        visit=lambda:self.call("retrievePlayerLandPossiblyCompressed",pid=b,id=a)["u"]
+        self.assertTrue(visit()["entities"][key]["c"]["Assistance"]["assistable"])
+        help_request=lambda:self.call("assistBuilding",pid=b,id=key,helpee=a,req=557)
+        offer=help_request()
+        self.assertIn("reward",offer)
+        self.restart()
+        self.assertEqual(help_request(),offer)
+        self.assertFalse(visit()["entities"][key]["c"]["Assistance"]["assistable"])
+        own=self.call("retrieveMyLandPossiblyCompressed")["u"]["player"]
+        self.assertIn(b,own["entities"][key]["c"]["Assistance"]["AvailableAssistances"])
+        first=self.call("acceptAssistance",helper=b,buildingIds=[int(key)],req=858)
+        self.assertIn(key,first["entities"])
+        after=deepcopy(self.game.progress.player["resources"])
+        self.restart()
+        self.assertEqual(self.call("acceptAssistance",helper=b,buildingIds=[int(key)],req=858),first)
+        self.assertFalse(self.call("acceptAssistance",helper=b,buildingIds=[key])["entities"])
+        self.assertEqual(after,self.game.progress.player["resources"])
+
+    def test_vault_store_promotion_and_sold_out_content_follow_real_state(self):
+        s=self.game.progress.services
+        stamp=server.now_ms()
+        sku=s.publish({"kind":"gift","name":"测试补充包","money":250,"limit":1},stamp)
+        content=self.call("getStoreContentPromos")
+        wire=content["storeSpecialBundle"][0]["uniqueId"]
+        self.assertIn(wire,content["overrideMap"])
+        popup=self.call("getPromoPopupForProductId",productId=wire,route="promo")
+        self.assertEqual(popup["dialogParams"]["title"],"测试补充包")
+        self.assertTrue(self.call("beginSteamPurchase",productId=wire)["success"])
+        self.assertFalse(self.call("getStoreContentPromos")["storeSpecialBundle"])
+        self.assertEqual(self.call("getPromoPopupForProductId",productId=wire)["popupMode"],"None")
+        s.publish({"kind":"vault","template":"secretVault1"},stamp)
+        self.assertTrue(self.call("currentEventData",route="bn-mystery-box")["hasEnded"])
+        self.game.progress.player["experience"]["level"]=25
+        self.game.profile["nanopods"]=800
+        view=self.call("currentEventData",route="bn-mystery-box")
+        self.assertEqual(view["maxLevelForBracket"],29)
+        self.assertEqual(view["pickOptions"]["B"]["freePicks"],1)
+        before=sum(self.game.progress.units.values())
+        draw=lambda:self.call("mysteryBoxPick",req=800,pickOption="B",route="bn-mystery-box")
+        result=draw()
+        self.assertEqual((len(result["rolled"]),len(result["free"])),(10,1))
+        self.restart()
+        self.assertEqual(draw(),result)
+        self.assertEqual(sum(self.game.progress.units.values()),before+11)
+        self.assertEqual(self.game.profile["nanopods"],800-view["pickOptions"]["B"]["cost"])
+
+    def test_published_competitions_score_real_members_and_pay_after_close(self):
+        import uuid
+        from realm_competition import tier_for_rank
+        a=self.game.profile["player_id"]
+        b=self.register("竞技对手")
+        with self.realm.db:
+            self.realm.create_guild(a,"第一公会","AAA",{})
+            self.realm.create_guild(b,"第二公会","BBB",{})
+        def publish(event):
+            rid=str(uuid.uuid4())
+            self.realm.admin(dict(player="all",action="publish",requestId=rid,event=event))
+            return rid
+        def close(rid):
+            self.realm.admin(dict(player="all",action="close",requestId=str(uuid.uuid4()),id=rid))
+        s=self.game.progress.services
+        fam=next(k for k in s.matches.families if "infected" in k or "zombie" in k)
+        rid=publish(dict(kind="infected",template=fam,rankConfig="invasionEvent9"))
+        eid=self.game.profile["sharedPublications"][rid]
+        route="bn-invasion"
+        self.assertFalse(self.call("getEvents",route=route)["currentEvent"]["hasParticipated"])
+        s.won({"localEvent":eid},server.now_ms())
+        self.game.save()
+        board=self.call("getInvasionLeaderboardInfo",route=route,eventId="invasionEvent9")
+        self.assertEqual(board["playerScore"]["score"],50)
+        self.assertEqual(board["guildScore"]["rank"],1)
+        self.assertFalse(self.call("getInvasionLeaderboardInfo",pid=b,route=route,eventId="invasionEvent9")["playerLeaderboard"])
+        close(rid)
+        reward=self.call("getEvents",route=route)["completedEvents"][0]["playerReward"]
+        self.assertEqual(reward["amount"]["currency"],200)
+        config=s.invasion_configs["invasionEvent9"]
+        self.assertEqual(tier_for_rank(config["fixedRewards"],4)["rewards"]["amount"]["currency"],100)
+        pods=self.game.profile["nanopods"]
+        claim=lambda:self.call("collect",route=route,eventId="invasionEvent9",req=9001)
+        original=claim()
+        self.restart()
+        self.assertEqual(claim(),original)
+        self.assertEqual(self.game.profile["nanopods"],pods+200)
+        self.assertEqual(self.call("getEvents",route=route)["completedEvents"],[])
+        rid=publish(dict(kind="minigvg",template="config_march2015"))
+        groups=self.realm
+        arena=groups.arena
+        other=groups.player(b)
+        for game in (self.game,other):
+            game.progress.units["s_trooper"]=2
+            game.save()
+        scores=self.call("findMatches",route="bn-async")["miniGVGScores"]
+        self.assertGreater(scores[b],0)
+        m=arena.create(a,b,arena.defense(self.game),arena.defense(other),"async")
+        arena.finish(m,a)
+        self.assertIs(self.call("getAsyncResults",pid=b)["results"][-1]["winner"],False)
+        self.assertIs(self.call("getAsyncResults")["results"][-1]["winner"],True)
+        points=self.call("getMiniGvGLeaderboardInfo",route="bn-minigvg",eventId="config_march2015")["playerScore"]["score"]
+        self.assertEqual(points,scores[b])
+        self.assertTrue(self.call("getEvents",pid=b,route="bn-minigvg")["currentEvent"]["hasParticipated"])
+        m=arena.create(a,b,arena.defense(self.game),arena.defense(other),"async")
+        arena.finish(m,b)
+        self.assertGreater(self.call("getMiniGvGLeaderboardInfo",pid=b,route="bn-minigvg",eventId="config_march2015")["playerScore"]["score"],0)
+        self.assertLess(self.call("getMiniGvGLeaderboardInfo",route="bn-minigvg",eventId="config_march2015")["playerScore"]["score"],points)
+        tier=self.call("getNextTierInfo",route="bn-minigvg")
+        self.assertEqual(tier["rankOfNextTier"],1)
+        self.assertGreater(tier["pointsToNextTier"],0)
+        close(rid)
+        self.restart()
+        self.assertEqual(self.call("getEvents",pid=b,route="bn-minigvg")["completedEvents"][0]["guildRank"],1)
+
+    def test_native_missing_commands_and_notification_reconnect(self):
+        for name in ("getUnknownLocalFeature","findUnknownLocalFeature","retrieveUnknownLocalFeature","unknownLocalAction"):
+            with self.subTest(name=name), self.assertLogs(level="WARNING") as trace:
+                result=self.call(name)
+                self.assertFalse(result["success"])
+                self.assertEqual(result["errors"][0][0],"base")
+                self.assertIn(name,trace.output[0])
+        self.game.profile["nanopods"] = 111
+        channel=server.GameChannel()
+        frames=channel.exchange(self.game,dict(cmd="reconnect",req=10,ses="session",to="rcpn",data={}))
+        self.assertEqual(frames[0]["data"]["status"],"success")
+        self.assertEqual(frames[1]["data"]["currencyBalances"]["GOLD"],111)
+        self.assertFalse(channel.pushes(self.game))
+        for name in ("advanceBattle","cancelBattle"):
+            self.assertEqual(self.call(name,battleId="missing")["battle"]["type"],"outOfDate")
+
+    def test_friend_visit_reads_persisted_land_and_respects_relationship(self):
+        guest=self.game.profile["player_id"]
+        friend=self.register("来访玩家")
+        host=self.game.progress
+        key=next(k for k,e in host.entities.items() if "Placeable" in e["c"])
+        host.entities[key]["c"]["Placeable"]["x"]=29
+        self.game.save()
+        def visit(): return self.call("retrievePlayerLandPossiblyCompressed",pid=friend,id=guest)
+        self.assertFalse(visit()["success"])
+        self.call("inviteFriend",uuid=friend)
+        self.assertEqual(self.call("getMutualFriends",pid=friend)["friends"],[])
+        self.assertFalse(visit()["success"])
+        self.call("addFriend",pid=friend,uuid=guest)
+        self.restart()
+        self.assertEqual([u["uuid"] for u in self.call("getMutualFriends",pid=friend)["friends"]],[guest])
+        land=visit()["u"]
+        self.assertEqual(land["user"]["id"],guest)
+        self.assertEqual(land["user"]["type"],"user")
+        self.assertEqual(land["entities"][key]["c"]["Placeable"]["x"],29)
+        self.assertEqual(land["land"],self.game.progress.player["land"])
+        self.assertFalse({"army","resources","account","mission","player"} & land.keys())
+        self.call("blockFriend",uuid=friend)
+        self.assertFalse(visit()["success"])
+
+    def test_backlogged_chat_and_async_results_page_without_skipping(self):
+        first=self.call("sendGuildChatMessage",message="起点")["guildChatMessages"]["lastShownMessageId"]
+        pid=self.game.profile["player_id"]
+        with self.realm.db:
+            self.realm.db.executemany("INSERT INTO messages(room,player,body,stamp) VALUES('world',?,?,1)",
+                                      [(pid,str(i)) for i in range(101)])
+            self.realm.db.execute("INSERT INTO messages(room,player,body,stamp) VALUES('guild/7',?,'hidden',1)",(pid,))
+            import json
+            self.realm.db.executemany("INSERT INTO results(player,data,match) VALUES(?,?,?)",
+                [(pid,json.dumps({"mode":mode,"match":str(i)}),str(i)) for i,mode in enumerate(["live"]*20+["async"]*21)])
+        self.assertEqual(self.call("getGuildChatMessagesCount",lastShownMessageId=first)["guildChatMessagesCount"],101)
+        page=self.call("getGuildChatMessages",lastShownMessageId=first)["guildChatMessages"]
+        self.assertEqual([row["message"] for row in page["messages"]],list(map(str,range(100))))
+        self.assertEqual(self.call("getGuildChatMessages",lastShownMessageId=page["lastShownMessageId"])["guildChatMessages"]["messages"][0]["message"],"100")
+        reports=self.call("getAsyncResults")["results"]
+        self.assertEqual([row["match"] for row in reports],list(map(str,range(20,40))))
+        self.restart()
+        self.assertEqual([row["match"] for row in self.call("getAsyncResults")["results"]],["40"])
+        self.assertEqual(self.call("getAsyncResults")["results"],[])
+
     def test_stale_battle_starts_leave_the_current_battle_playable(self):
         p = self.game.progress
         p.player["experience"]["level"]=25
@@ -406,6 +614,8 @@ class SavedActionsTests(unittest.TestCase):
             g.progress.units["s_trooper"] = 2
             g.save()
         p = self.game.progress
+        # One retreat and forty victories each spend one arena entry.
+        p.wallet({"resources":{"pvp_energy":41*self.realm.arena.async_rules["fightCost"]}})
         p.wallet({"money":100})
         place = dict(id=92600, type=statue, createdAt=1, x=4, y=4)
         self.assertFalse(p.mutate("createBuildingWithMods", place))
@@ -416,11 +626,11 @@ class SavedActionsTests(unittest.TestCase):
         for mid in milestones:
             self.call("startMission", missionId=mid)
         formation = [{"unitType":"s_trooper","unitId":1,"tileId":0}]
-        def start():
-            return self.call("startCombatAgainstPlayer", enemyId=other, units=formation, route="bn-async")["id"]
-        self.call("cancelBattle", battleId=start(), route="bn-async")
+        def start(n):
+            return self.call("startCombatAgainstPlayer", enemyId=other, units=formation, req=4000+n,route="bn-async")["id"]
+        self.call("cancelBattle", battleId=start(0), route="bn-async")
         for n in range(1,41):
-            battle = start()
+            battle = start(n)
             damage = {str(u["unitId"]):u["hp"] for u in self.realm.arena.get(battle)["sides"][other]}
             action = dict(battleId=battle, athd=damage, done=True, route="bn-async")
             if n == 10:
@@ -459,6 +669,12 @@ class SavedActionsTests(unittest.TestCase):
         cost = {"resources":{"concrete":1000, "iron":35}, "money":600}
         approved = {"costReduction":{"concrete":1000,"iron":30,"money":100,"z2points":0}}
         self.assertEqual(p.payment(cost, approved), {"currency":31, "resources":{"concrete":0,"iron":5},"money":500})
+        wealth["resources"]["iron"] += 5
+        nested = {"costReduction":{"resources":{"concrete":1000,"iron":30},"money":100,"z2points":0}}
+        reduced = p.payment(cost,nested)
+        self.assertEqual(reduced["resources"]["iron"],10)
+        self.assertLessEqual(reduced["currency"],31)
+        wealth["resources"]["iron"] -= 5
         for invalid in (None, {"concrete":999}, {"concrete":-1}, {"money":True}, {"z2points":100}):
             self.assertFalse(p.spend(cost, invalid))
         self.assertFalse(p.spend({**cost, "currency":1}, approved))

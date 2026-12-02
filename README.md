@@ -16,7 +16,7 @@ download_depot 251670 251671 1046992000377466188
 
 **3. 装好三样东西。** 已经有的可以跳过。
 
-- 在 Steam 库中安装**现行版 Battle Nations**。安装好就够了，后面会从里面读取动画。[打开 Steam 游戏页](https://store.steampowered.com/app/251670/Battle_Nations/)
+- 在 Steam 库中安装**现行版 Battle Nations**。准备客户端时会从中读取后期单位的动画和开火音效。[打开 Steam 游戏页](https://store.steampowered.com/app/251670/Battle_Nations/)
 - 安装 **Python 3.13 的 Windows 64 位版本**，按默认选项安装。[下载 Python](https://www.python.org/downloads/windows/)
 - 在 OpenAL 下载页选 **OpenAL 1.1 Windows Installer**，解压并运行 `oalinst.exe`。[下载 OpenAL](https://www.openal.org/downloads/)
 

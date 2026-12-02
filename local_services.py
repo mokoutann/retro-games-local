@@ -70,6 +70,10 @@ class LocalServices:
         self.strike_armies = asset("BSEncounters")["armies"]
         progress.encounters.update(self.strike_armies)
         self.matches=EventMatches(progress)
+        self.invasion_configs=asset("InvasionEventConfig")
+        self.guild_configs=asset("MiniGVGConfig")
+        self.competitions={**self.invasion_configs,**self.guild_configs}
+        self.labels.update(secretVault1="第一期秘密金库",config_dec2014="2014 年 12 月公会战",config_march2015="2015 年 3 月公会战")
         self.invasion_tags = self.invasion_tags_by_family()
 
     def invasion_tags_by_family(self):
@@ -185,6 +189,38 @@ class LocalServices:
         return {'products':products,'productsWithBundles':[],'displayOffers':False,'shouldAdvertise':False,
                 'description':'本机补给','receiptUrl':url+'/local/orders','receipturl':url+'/local/orders'}
 
+    def store_promos(self, stamp):
+        overrides, bundles = {}, []
+        for item in sorted(self.listings.values(),key=lambda i:i["nativeSlot"]):
+            if not self.available(item,stamp):continue
+            wire=OFFER_PREFIX+str(item["nativeSlot"])
+            unit=next(iter(item["rewards"].get("units",{})),None)
+            image=(self.g.troops[unit].get("icon") or "nanopod_trunk.png").removeprefix("bundle://") if unit else "nanopod_trunk.png"
+            if not image.endswith(".png"):image+="@2x.png"
+            title,contents,price=item["name"],self.contents(item),self.list_price(item)
+            overrides[wire]={"uniqueId":wire,"localizedName":title,"localizedDescription":contents,
+                             "mainImageName":image,"reward":contents,"purchaseButtonText":price,
+                             "impactBannerTitle":title,"impactBannerEndTime":item["end"],"promoBannerTitle":title}
+            bundles.append({"uniqueId":wire,"localizedName":title,"purchaseButtonText":price,
+                    "impactBannerTitle":title,"impactBannerEndTime":item["end"],"topIconName":image,"midIconName":image,
+                    "contentGroupTop":{"text":title,"imageName":image},"contentGroupMid":{"text":contents,"imageName":image},
+                    "contentGroupBot":{"text":price,"imageName":"resource_currency.png"}})
+        return {"overrideMap":overrides,"storeSpecialBundle":bundles}
+
+    def promo_popup(self, product, url, stamp):
+        from urllib.parse import urlencode
+        choices=[v for v in self.listings.values() if self.available(v,stamp) and
+                 (product is None or product in (v["id"],OFFER_PREFIX+str(v["nativeSlot"])))]
+        seen=self.state.get("shownPromos",[])
+        if product is None:choices=[i for i in choices if i["id"] not in seen]
+        if not choices:return {"popupMode":"None","dialogParams":{}}
+        item=max(choices,key=lambda x:(x["start"],x["nativeSlot"]))
+        if product is None:self.state.setdefault("shownPromos",[]).append(item["id"])
+        return {"popupMode":"Server","dialogParams":{"title":item["name"],"promoName":item["name"],
+            "promoId":item["id"],"promoEndTime":item["end"],"advertisedProductId":OFFER_PREFIX+str(item["nativeSlot"]),
+            "leftButtonLabel":"关闭","leftButtonAction":"","rightButtonLabel":"确定","rightButtonAction":"",
+            "htmlUrl":url+"/promo-details?"+urlencode({"title":item["name"],"contents":self.contents(item),"price":self.list_price(item)})}}
+
     def available(self, item, stamp):
         within_quota = item["limit"] == 0 or item["bought"] < item["limit"]
         return self.active(item,stamp) and self.eligible_level(item) and within_quota
@@ -272,6 +308,8 @@ class LocalServices:
                     contents=self.contents(v)) for v in reversed(list(self.listings.values()))],
                 "unitNames":self.unit_names,"stockTags":self.stock_tags,
                 "invasionTables":sorted(self.matches.families),
+                "guildCompetitions":[k for k in self.guild_configs if k!="config_test"],
+                "invasionCompetitions":[k for k in self.invasion_configs if k!="invasionTest"],
                 "boosts":self.active_boosts(stamp),
                 "offers":{k:{"cost":v["cost"],"seconds":v["lengthInSeconds"],"effects":v["multipliers"]} for k,v in self.offers.items()},
                 "gold":self.gold, "bosses":bosses,"shopTemplates":SHOP_TEMPLATES,
@@ -354,7 +392,9 @@ class LocalServices:
             (kind=="multiplier" and template not in self.offers) or
             (kind in ("infected","invasion") and (template not in self.matches.families
                 or (kind=="infected" and not any(k in template for k in ("infected","zombie")))))
-            or kind not in ("boss","infected","invasion","tag","multiplier")):
+            or (kind=="vault" and template!="secretVault1")
+            or (kind=="minigvg" and template not in self.guild_configs)
+            or kind not in ("boss","infected","invasion","tag","multiplier","vault","minigvg")):
             raise ValueError("请选择有效的活动模板")
         adjustments={}
         background=data.get("background")
@@ -375,11 +415,18 @@ class LocalServices:
                         raise ValueError("阶段奖励类型无效")
                     bounded(number,1 if field=="points" else 0,100000000)
                 adjustments[key]=dict(changes)
+        rank=None
+        if kind in ("invasion","infected"):
+            from realm_competition import invasion_template
+            rank=data.get("rankConfig") or invasion_template(template)
+            if rank is not None and rank not in self.invasion_configs:raise ValueError("入侵排名模板无效")
+        if kind=="minigvg":rank=template
         eid=template+"/"+uuid.uuid4().hex[:12]
         self.events[eid]={"id":eid,"kind":kind,"template":template,"name":name,"start":start,"end":start+duration,
                           "rewards":bundle,"points":0,"wins":0,"claimed":[],"nextSpawn":0}
         if adjustments:self.events[eid]["tierOverrides"]=adjustments
         if background:self.events[eid]["background"]=background
+        if rank:self.events[eid]["rankConfig"]=rank
         return eid
 
     def tiers(self,event):
@@ -532,7 +579,7 @@ class LocalServices:
                         del self.g.zones[zid]
                         changed=True
                 continue
-            if event["kind"] in ("tag","multiplier"):
+            if event["kind"] in ("tag","multiplier","vault","minigvg"):
                 continue
             if self.active(event,stamp):
                 table=self.matches.invasion(event["template"])
@@ -560,6 +607,9 @@ class LocalServices:
         event=self.events.get(zone.get("localEvent"))
         if event and self.active(event,stamp):
             event["wins"]+=1
+            if event.get("rankConfig") in self.invasion_configs:
+                points=5 if event["rankConfig"] in ("invasionEvent1","invasionEvent2") else 50
+                event["competitionScore"]=event.get("competitionScore",0)+points
             return event["rewards"]
         return {}
 

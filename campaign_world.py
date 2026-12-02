@@ -84,7 +84,10 @@ class CampaignWorld:
                 if key is not None and (mid in settled or count >= 1):
                     self.remove_encounter(zone, time.time_ns() // 1_000_000, won=False)
                     continue
-                icon=self.armies.get(zone.get("encounterId"),{}).get("icon")
+                formation = self.armies.get(zone.get("encounterId"), {})
+                if formation and zone.get("units"):
+                    self.place_on_grid(zone["units"], formation)
+                icon=formation.get("icon")
                 if icon:
                     zone.update(defenderIconUrl=icon,attackerIconUrl=icon)
 
@@ -121,9 +124,13 @@ class CampaignWorld:
             return sum(entity["type"] in names and entity["c"].get("Construction", {}).get("isCollected", True)
                        for entity in self.game.entities.values()) >= rule.get("count", 1)
         if kind == "MissionStatusPrereqConfig":
-            return (all(mid in completed for mid in rule.get("completeMissionIds", []))
-                    and all(mid not in completed for mid in rule.get("incompleteMissionIds", []))
-                    and (not rule.get("activeMissionIds") or bool(active.intersection(rule["activeMissionIds"]))))
+            if any(mid in completed for mid in rule.get("incompleteMissionIds", ())):
+                return False
+            milestones = rule.get("completeMissionIds", ())
+            visiting = rule.get("activeMissionIds", ())
+            return (not milestones and not visiting
+                    or bool(milestones) and all(mid in completed for mid in milestones)
+                    or bool(active.intersection(visiting)))
         if kind == "ActiveMissionPrereqConfig":
             return bool(active.intersection(rule.get("missionIds", []))) == rule.get("missionActive", True)
         if kind == "CompleteMissionPrereqConfig":
@@ -316,10 +323,13 @@ class CampaignWorld:
             preview.apply_mission(mid, restoring=True, only_map=region)
         return preview.remote[region] if preview else zones
 
-    def map_view(self, name):
+    def can_open_map(self, name):
         # WORLD_MAP is both the initial region and a late-game return portal.
         # Only the portal object on another map uses the latter prerequisite.
-        if name not in self.maps or (name!="WORLD_MAP" and name in self.npcs and not self.visible(name)):
+        return name in self.maps and (name=="WORLD_MAP" or name not in self.npcs or self.visible(name))
+
+    def map_view(self, name):
+        if not self.can_open_map(name):
             return {"encounters": {}, "npcs": []}
         entries = {}
         seen = set()
@@ -392,6 +402,12 @@ class CampaignWorld:
         self.game.objective_event("BuildingAssisted",entity["type"])
         return {"reward":reward,"remainingAssists":self.help_rules["maxAssists"]-len(recent)}
 
+    @staticmethod
+    def defense_state(entity, key, defeated, stamp):
+        if defeated.get(key+"/defense",0)>stamp:
+            return "damaged"
+        return entity["c"].get("DefenseStructure",{}).get("state","normal")
+
     def raid_preview(self,npc,request):
         if not self.visible(npc) or not self.npcs.get(npc,{}).get("isAttackable"):
             return {}
@@ -405,7 +421,9 @@ class CampaignWorld:
         layout=self.layout(self.npcs[npc]["landLayout"])
         troops=[]
         defenses=[]
-        for entity in self.npc_entities(npc).values():
+        stamp = time.time_ns()//1_000_000
+        defeated = self.state.get("raidDefenders",{}).get(npc,{})
+        for entity_id,entity in self.npc_entities(npc).items():
             pos=entity["c"]["Placeable"]
             cfg=self.game.compositions[entity["type"]]["componentConfigs"]
             for comp in ("Garrison","DefenseStructure"):
@@ -414,20 +432,37 @@ class CampaignWorld:
                 if abs(pos["x"]-x)>radius+size["x"] or abs(pos["y"]-y)>radius+size["y"]:
                     continue
                 if comp=="Garrison":
-                    troops.extend(entity["c"].get(comp,{}).get("units",[]))
-                elif info.get("unitId"):
-                    defenses.append(info["unitId"])
-        troops=[k for k in troops+layout.get("militias",[]) if isinstance(k,str) and k in self.game.troops]
-        defenders=troops[:slots.get("basic",8)]+[k for k in defenses if k in self.game.troops][:slots.get("buildings",2)]
-        units=[{"id":100+i,"unitName":k,"gridId":i,"level":0,"waveNumber":0} for i,k in enumerate(defenders[:15])]
+                    troops.extend((f"{entity_id}/garrison/{i}",unit)
+                                  for i,unit in enumerate(entity["c"].get(comp,{}).get("units",[])))
+                elif info.get("unitId") and self.defense_state(entity,entity_id,defeated,stamp)=="normal":
+                    defenses.append((entity_id+"/defense", info["unitId"]))
+        troops.extend((f"militia/{i}",unit) for i,unit in enumerate(layout.get("militias",[])))
+        def available(entries):
+            return [(key,unit) for key,unit in entries if isinstance(unit,str) and unit in self.game.troops
+                    and defeated.get(key,0)<=stamp]
+        troops,defenses=available(troops),available(defenses)
+        defenders=troops[:slots.get("basic",8)]+defenses[:slots.get("buildings",2)]
+        units=[{"id":100+i,"unitName":unit,"level":0,"waveNumber":0} for i,(_,unit) in enumerate(defenders)]
+        self.place_on_grid(units, {"layoutId":config["layout"]})
         previous=self.state.get("raid",{})
         battle=self.game.profile.get("pve")
         if previous and battle and battle.get("zone")==previous["id"]:
             # Saves from before raids carried their own snapshot still reference this preview.
             battle.setdefault("raidEncounter",previous)
         self.state["raid"]={"id":"raid-"+uuid.uuid4().hex,"npcRaid":True,"units":units,"landId":npc,"mode":mode,
+            "defenderSources":{str(u["id"]):key for u,(key,_) in zip(units,defenders)},
             "encounterId":"","missionId":"","landBounds":{"x":x,"y":y,"width":size["x"],"height":size["y"]}}
-        return {"units":units, "hasMoreUnits":False}
+        return {"units":units, "hasMoreUnits":len(troops)+len(defenses)>len(defenders)}
+
+    def record_raid_casualties(self,zone,health,stamp):
+        sources = zone.get("defenderSources",{})
+        losses = [sources[key] for key,hp in health.items() if hp == 0 and key in sources]
+        if losses:
+            npc = zone["landId"]
+            until = stamp + self.battle_rules["settings"]["lootCooldownTimeSeconds"]*1000
+            defeated = self.state.setdefault("raidDefenders",{}).setdefault(npc,{})
+            defeated.update(dict.fromkeys(losses,until))
+            self.map_changed(npc)
 
     def raid_loot(self,zone,keys,stamp):
         npc=zone["landId"]
@@ -436,8 +471,16 @@ class CampaignWorld:
         bundles=[self.battle_rules["zones"][zone["mode"]].get("combatRewards",{})]
         for key in dict.fromkeys(keys):
             entity=self.npc_entities(npc).get(key,{})
-            reward=self.game.compositions.get(entity.get("type"),{}).get("componentConfigs",{}).get("BattleReward")
-            if reward and history.get(key,0)<=stamp:
+            config=self.game.compositions.get(entity.get("type"),{}).get("componentConfigs",{})
+            reward=config.get("BattleReward")
+            if not reward:continue
+            bounds=zone["landBounds"]
+            pos=entity["c"]["Placeable"]
+            w,h=(config.get("Placeable",{}).get(axis,1) for axis in ("width","height"))
+            if pos.get("flip"):w,h=h,w
+            inside=(pos["x"]<bounds["x"]+bounds["width"] and bounds["x"]<pos["x"]+w and
+                    pos["y"]<bounds["y"]+bounds["height"] and bounds["y"]<pos["y"]+h)
+            if inside and history.get(key,0)<=stamp:
                 history[key]=stamp+cooldown
                 bundles.append(reward.get("rewards",{}))
                 self.game.objective_event("AttackNPCBuilding",(npc,entity["type"]))
@@ -446,10 +489,26 @@ class CampaignWorld:
     def visit(self, npc, stamp=None):
         data = self.npcs[npc]
         name = data["landLayout"]
-        recent=self.assists(npc,int(time.time()*1000) if stamp is None else stamp)
+        stamp = int(time.time()*1000) if stamp is None else stamp
+        recent=self.assists(npc,stamp)
         entities=dict(self.npc_entities(npc))
+        looted = self.state.get("looted",{}).get(npc,{})
+        defeated = self.state.get("raidDefenders",{}).get(npc,{})
+        cooldown = self.battle_rules["settings"]["lootCooldownTimeSeconds"]*1000
         for key,entity in entities.items():
             comps=entity["c"]
+            if "DefenseStructure" in comps:
+                defense=dict(comps["DefenseStructure"],state=self.defense_state(entity,key,defeated,stamp))
+                comps=dict(comps,DefenseStructure=defense)
+                entities[key]=dict(entity,c=comps)
+            if defeated and "units" in comps.get("Garrison",{}):
+                survivors = [unit for i,unit in enumerate(comps["Garrison"]["units"])
+                             if defeated.get(f"{key}/garrison/{i}",0)<=stamp]
+                comps = dict(comps,Garrison=dict(comps["Garrison"],units=survivors))
+                entities[key]=dict(entity,c=comps)
+            if key in looted and "BattleReward" in comps:
+                comps=dict(comps,BattleReward=dict(comps["BattleReward"],lastLooted=looted[key]-cooldown))
+                entities[key]=dict(entity,c=comps)
             if "Assistance" in comps:
                 assistance=dict(comps["Assistance"],assistable=self.can_assist(npc,key,recent))
                 entities[key]=dict(entity,c=dict(comps,Assistance=assistance))
@@ -458,29 +517,39 @@ class CampaignWorld:
                 "land": {"layout": name, "expansions": self.layout(name).get("initialExpansions", [])},
                 "battle": {"canBeAttacked": data.get("isAttackable", False), "zones": self.zones(npc), "withdraws": {}},
                 "remainingAssists": max(0,self.help_rules["maxAssists"]-len(recent)) if data.get("isHelpable") else 0,
-                "lastModifiedAt": self.state.get("revision", 1), "entities": entities}
+                "lastModifiedAt": max(self.state.get("revision",1),max((t for t in defeated.values() if t<=stamp),default=0)),
+                "entities": entities}
+
+    def place_on_grid(self, units, encounter):
+        layout = self.battle_rules["layouts"][encounter.get("layoutId", "equal_5x3")]
+        side = "defender" if encounter.get("isPlayerAttacker", True) else "attacker"
+        cells = [i for i, cell in enumerate(chain.from_iterable(layout["baseGrids"][side])) if cell == "S"]
+        occupied = {}
+        unplaced = []
+        for unit in units:
+            used = occupied.setdefault(unit.get("waveNumber", 0), set())
+            tile = unit.get("gridId")
+            if tile in cells and tile not in used:
+                used.add(tile)
+            else:
+                unplaced.append(unit)
+        for unit in unplaced:
+            wave = unit.get("waveNumber", 0)
+            while len(occupied.setdefault(wave, set())) == len(cells):
+                wave += 1
+            tile = next(i for i in cells if i not in occupied[wave])
+            occupied[wave].add(tile)
+            unit.update(gridId=tile, waveNumber=wave)
 
     def encounter_units(self, encounter):
-        slots_by_wave = {}
-        stock = encounter.get("units", [])
-        for u in stock:
-            if "gridId" in u:
-                slots_by_wave.setdefault(u.get("waveNumber", 0), set()).add(u["gridId"])
         units = []
-        for i,u in enumerate(stock):
+        for i,u in enumerate(encounter.get("units", [])):
             kind = u.get("unitId")
             if kind not in self.game.troops:
                 continue
-            wave = u.get("waveNumber", 0)
-            slots = slots_by_wave.setdefault(wave, set())
-            tile = u.get("gridId")
-            if tile is None:
-                tile = next((t for t in range(15) if t not in slots), None)
-                if tile is None:
-                    continue
-                slots.add(tile)
-            units.append({**u, "id": 100+i, "gridId": tile, "unitName": kind, "waveNumber": wave,
+            units.append({**u, "id": 100+i, "unitName": kind, "waveNumber": u.get("waveNumber", 0),
                           "level": min(max(0,int(u.get("level",0))), len(self.game.troops[kind]["stats"])-1)})
+        self.place_on_grid(units, encounter)
         return units
 
     def map_changed(self, land):
@@ -557,6 +626,12 @@ class CampaignWorld:
                           for dx in range(0, max(1, 13-width), 2) for dy in range(0, max(1, 13-height), 2)]
             rng = random.Random(zid)
             rng.shuffle(candidates)
+            if land==self.HOME and self.game.profile.get("defenseLocations"):
+                owned={tuple(plot) for plot in plots}
+                hints=[(px,py) for px,py in self.game.profile["defenseLocations"]
+                       if all((x//12,y//12) in owned for x in range(px,px+width) for y in range(py,py+height))]
+                rng.shuffle(hints)
+                candidates=hints+candidates
             pos = next(((x,y) for x,y in candidates if all(x+width<=a or y+height<=b or a+w<=x or b+h<=y
                                                             for a,b,w,h in occupied)), None)
             if pos is None:

@@ -68,12 +68,39 @@ class ArmyCare:
         view=self.hospitals.get(key,{})
         return bool(self.transformations.get(key) or any(view.get(k) for k in ("activeHeal","queuedHeals","toCollect")))
 
-    def admit_patient(self, kind):
+    def admit_patient(self, kind, source=None):
+        untreated=self.game.profile.get("last_pve",{}).get("untreated",{})
+        if source in (None,"last_pve") and untreated.get(kind,0)>0:
+            untreated[kind]-=1
+            source="last_pve"
+        origins=self.game.profile.get("injuryOrigins",{})
+        for key in ((source,) if source else tuple(origins)):
+            counts=origins.get(key,{})
+            if counts.get(kind,0)>0:
+                counts[kind]-=1
+                if not counts[kind]:del counts[kind]
+                if not counts:origins.pop(key)
+                break
         remaining = self.injured[kind] - 1
         if remaining:
             self.injured[kind] = remaining
         else:
             del self.injured[kind]
+
+    def note_injuries(self,source,counts):
+        tagged=self.game.profile.setdefault("injuryOrigins",{}).setdefault(source,{})
+        for kind,n in counts.items():
+            if n:tagged[kind]=tagged.get(kind,0)+n
+
+    def heal_from(self,source,kind):
+        p=self.game
+        tagged=p.profile.get("injuryOrigins",{}).get(source,{})
+        if not isinstance(kind,str) or self.injured.get(kind,0)<=0 or tagged.get(kind,0)<=0:return False
+        from math import ceil
+        if not p.spend({"currency":ceil(p.troops[kind]["size"]*p.currency_rules["healCostPerSize"])}):return False
+        self.admit_patient(kind,source)
+        p.units[kind]=p.units.get(kind,0)+1
+        return True
 
     def transform(self, cmd, data, stamp):
         key = str(data.get("entity", ""))
@@ -117,6 +144,8 @@ class ArmyCare:
 
     def available(self, kind):
         reserved = sum(roster.count(kind) for roster in self.garrisons.values())
+        stamp=time.time_ns()//1_000_000
+        reserved+=sum(item["units"].get(kind,0) for item in self.game.profile.get("raidReserves",{}).values() if item["expires"]>stamp)
         return max(0, self.game.units.get(kind,0)-reserved)
 
     @staticmethod
@@ -216,7 +245,7 @@ class ArmyCare:
         return True
 
     def garrison(self, data):
-        key = str(data["id"])
+        key = str(data.get("id",""))
         entity = self.game.entities.get(key)
         if not entity or not entity["c"].get("Construction",{}).get("isCollected",True):
             return False

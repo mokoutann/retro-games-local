@@ -32,6 +32,62 @@ class CareReconnectTests(unittest.TestCase):
                            cost={"totalCost":{"time":1000}})
         self.assertEqual(result["status"],"success")
 
+    def test_downed_owned_units_reach_their_facilities_once(self):
+        # Seed 1085 previously lost all four casualties permanently on settlement.
+        kinds = ["s_trooper_gatlingGrenadier", "s_sandbags", "rb_ship_jetski_player", "s_gunner"]
+        army = [{"unitType": kind, "unitId": i + 1, "tileId": i} for i, kind in enumerate(kinds)]
+        army.append({"unitType": kinds[0], "unitId": 5, "tileId": 4, "spawned": True})
+        army.append({"unitType": "def_blockhouse", "unitId": 6, "tileId": 5})
+        for index, outcome in enumerate(("win", "lose", "retreat")):
+            with self.subTest(outcome=outcome):
+                p = self.progress
+                for kind in kinds:
+                    p.units[kind] = 2
+                p.units["def_blockhouse"] = 1
+                before = dict(p.care.injured)
+                zid = "care-" + outcome
+                encounter = next(name for name, row in p.encounters.items() if row["units"])
+                self.assertTrue(p.campaign.spawn(p.campaign.HOME, encounter, zid, effect={"x":0,"y":0}))
+                req = 400 + 10 * index
+                self.assertEqual(self.send("startBattleOnArmy", req, battleId=zid, units=army)["battleId"], zid)
+                battle = p.profile["pve"]
+                battle["seed"] = 1085
+                enemy_damage = dict(battle["enemyHealth"]) if outcome == "win" else {}
+                self.send("advanceBattle", req + 1, battleId=zid, dthd=dict(battle["ownHealth"]),
+                          athd=enemy_damage, done=False)
+                self.reopen()
+                finish = "cancelBattle" if outcome == "retreat" else "advanceBattle"
+                first = self.send(finish, req + 2, battleId=zid, done=True)
+                self.reopen()
+                self.assertEqual(self.send(finish, req + 2, battleId=zid, done=True), first)
+                self.assertEqual(first["killed"][self.game.profile["player_id"]], dict.fromkeys(kinds, 1))
+                patients = self.send("getHealView", req + 3)["injuredUnits"]
+                roster = self.send("getArmyView", req + 4)["units"]
+                for kind in kinds:
+                    self.assertEqual(patients.get(kind, 0), before.get(kind, 0) + 1, kind)
+                    self.assertEqual(roster[kind]["available"], 1, kind)
+                self.assertNotIn("def_blockhouse", patients)
+                self.assertEqual(roster["def_blockhouse"]["available"], 1)
+
+        # Repairable defenses and ships enter their own facilities just like infantry.
+        facilities = (("s_trooper_gatlingGrenadier", "comp_mil_hospital"),
+                      ("s_sandbags", "comp_mil_vehRepairBay"), ("rb_ship_jetski_player", "comp_mil_shipRepairBay"))
+        stamp = server.now_ms() - 10000
+        for i, (kind, facility) in enumerate(facilities):
+            key = 84000 + i
+            self.progress.entities[str(key)] = {"type":facility, "c":{}}
+            started = self.send("startHealing", 500 + i, entity=key, unitName=kind, currentTime=stamp,
+                                cost={"totalCost":{"time":1}})
+            self.assertEqual(started["status"], "success")
+        self.reopen()
+        for i, (kind, _) in enumerate(facilities):
+            self.assertEqual(self.send("collectHealedUnits", 510 + i, entity=84000 + i,
+                                       currentTime=server.now_ms())["status"], "success")
+        self.reopen()
+        roster = self.send("getArmyView", 520)["units"]
+        for kind, _ in facilities:
+            self.assertEqual(roster[kind]["available"], 2)
+
     def test_construction_workers_and_mixed_hospitals_survive_reconnect(self):
         p = self.progress
         now = server.now_ms()

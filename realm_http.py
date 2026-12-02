@@ -80,6 +80,9 @@ class PlayerHTTP(BaseHTTPRequestHandler):
         if path=="/v1/logout":
             r.logout(token);return {"ok":True}
         g=r.player(pid)
+        if path=="/v1/news":
+            from progression import now_ms
+            return {"articles":r.news(now_ms())}
         if path=="/v1/game/open":
             identifier=secrets.token_urlsafe(16)
             r.channels[token]={"id":identifier,"channel":GameChannel(),"last":0}

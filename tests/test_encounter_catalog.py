@@ -30,6 +30,52 @@ class MissionCatalogTests(unittest.TestCase):
             self.p.entities[str(80000+i)]={"type":kind,"c":{"Construction":{"isCollected":True},
                                           "Placeable":{"x":i%8*6,"y":i//8*6}}}
 
+    def test_stock_encounter_grids_and_legacy_wounded_units(self):
+        for name, encounter in self.world.armies.items():
+            units = self.world.encounter_units(encounter)
+            self.assertEqual(len(units),sum(u["unitId"] in self.p.troops for u in encounter["units"]),name)
+            layout = self.world.battle_rules["layouts"][encounter.get("layoutId","equal_5x3")]
+            side = "defender" if encounter.get("isPlayerAttacker",True) else "attacker"
+            cells = sum(layout["baseGrids"][side],[])
+            self.assertTrue(all(cells[u["gridId"]]=="S" for u in units),name)
+            self.assertEqual(len(units),len({(u["waveNumber"],u["gridId"]) for u in units}),name)
+        units = [{"unitName":"s_raptor","id":101,"gridId":0,"hp":7},{"id":102,"gridId":1}]
+        self.world.place_on_grid(units,{"layoutId":"equal_3x3"})
+        self.assertEqual(units[0],{"unitName":"s_raptor","id":101,"gridId":2,"hp":7,"waveNumber":0})
+        self.assertEqual(units[1]["gridId"],1)
+
+    def test_three_tronk_iron_deposits_keep_victory_across_visits(self):
+        mid, npc = "p01_TRONK_040_AttackIron", "TronkBase"
+        p, world = self.p, self.world
+        p.missions["completedMissions"].extend(("p01_TRONK_010_AttackRaiders","p01_TRONK_030_AttackTronk"))
+        self.game.reply("startMission",{"missionId":mid})
+        enemy = p.profile["player_id"]+"/"+npc
+        visit = self.game.reply("retrievePlayerLandPossiblyCompressed",{"id":enemy})["u"]
+        mines = [(k,e["c"]["Placeable"]) for k,e in visit["entities"].items() if e["type"]=="comp_resNode_iron"]
+        self.assertEqual(len(mines),3)
+        for i,(mine,loc) in enumerate(mines,1):
+            query = {"enemyId":enemy,"x":loc["x"],"y":loc["y"]}
+            self.game.reply("getBattleLayout",query)
+            deployed = set(world.state["raid"]["defenderSources"].values())
+            raid = self.game.reply("startBattleWithLootables",{"enemyId":enemy,"units":[],"lootables":[{"id":mine}]})
+            self.game.reply("advanceBattle",{"battleId":raid["battleId"],"athd":dict(p.profile["pve"]["enemyHealth"]),"done":True})
+            self.game.reply("getBattleLayout",query)
+            self.assertTrue(deployed.isdisjoint(world.state["raid"]["defenderSources"].values()))
+            current = self.game.reply("retrievePlayerLandPossiblyCompressed",{"id":enemy})["u"]["entities"]
+            self.assertGreater(current[mine]["c"]["BattleReward"]["lastLooted"],0)
+            for entity_id,entity in current.items():
+                original = world.npc_entities(npc)[entity_id]["c"].get("Garrison",{}).get("units")
+                if original is not None:
+                    defeated = world.state["raidDefenders"][npc]
+                    self.assertEqual(entity["c"]["Garrison"]["units"],[unit for index,unit in enumerate(original)
+                        if f"{entity_id}/garrison/{index}" not in defeated])
+            reply = self.game.reply("completeMission",{"missionId":mid})
+            if i < 3:
+                self.assertIn("errors",reply)
+            else:
+                self.assertEqual(reply["status"],"success")
+        self.assertEqual(p.missions["completedMissions"].count(mid),1)
+
     def test_every_mission_building_raid_can_visit_attack_and_count_the_target(self):
         from boss_assets import with_history
         flags=with_history("NPCs",{"peaceful":{"isAttackable":False,"zoneIds":["occupy"]},

@@ -59,6 +59,16 @@ class HaulerTests(unittest.TestCase):
         self.assign(712, 0)
         self.assertEqual(self.home()["population"]["allocatedPopulation"], self.initial_workers - 1)
 
+    def test_old_assignment_cannot_overwrite_new_assignment_after_reconnect(self):
+        self.assign(712,3)
+        old = self.request
+        self.assign(712,1)
+        self.reconnect()
+        self.request = old - 1
+        self.assertEqual(self.assign(712,3)["status"],"success")
+        self.assertEqual(self.home()["entities"]["712"]["c"]["Depot"]["haulersAssigned"],1)
+        self.assertEqual(self.home()["population"]["allocatedPopulation"],self.initial_workers+1)
+
     def test_old_save_limits_and_retry_after_later_edit(self):
         old = json.loads(self.game.path.read_bytes())
         old["world"]["player"]["entities"]["712"]["c"].pop("Depot", None)

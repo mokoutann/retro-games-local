@@ -157,6 +157,7 @@ def prepare(project, client, supplied=()):
             for name in (Path(rel).name, *row.get("sources", [])):
                 refs_by_source[name].update(row.get("refs", []))
         loaded_sources = set()
+        sounds = set()
         refs = {}
         for relative, row in missing.items():
             output = stage/relative
@@ -224,6 +225,8 @@ def prepare(project, client, supplied=()):
                 if not output.exists():
                     if row.get("animation") and bundles:
                         stems.add(row["animation"])
+                    elif row.get("sound") and bundles:
+                        sounds.add(row["sound"])
                     else:
                         pending.append(f"{relative}（{row['from']}）")
         if pending:
@@ -231,6 +234,9 @@ def prepare(project, client, supplied=()):
         if stems:
             from resource_import.animations import convert
             convert(bundles, stems, stage/"historical-strikes")
+        if sounds:
+            from resource_import.audio import convert_sounds
+            convert_sounds(bundles, sounds, stage/"historical-strikes")
         for rel, output in staged.items():
             row = missing[rel]
             if not valid(output, row["kind"], row["sha256"]):

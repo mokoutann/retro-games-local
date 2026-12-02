@@ -22,10 +22,12 @@ function choices(select, rows) {
 }
 function renderTemplates() {
   const f = $("publish").elements;
-  const items = {boss:state.bosses,invasion:state.invasionTables,infected:state.invasions,tag:state.stockTags,multiplier:Object.keys(state.offers)}[f.kind.value];
+  const items = {vault:["secretVault1"],minigvg:state.guildCompetitions,boss:state.bosses,invasion:state.invasionTables,infected:state.invasions,tag:state.stockTags,multiplier:Object.keys(state.offers)}[f.kind.value];
   const rewards=$("publish").querySelector(":scope > fieldset");
-  rewards.hidden=rewards.disabled=["tag","multiplier"].includes(f.kind.value);
+  rewards.hidden=rewards.disabled=["tag","multiplier","minigvg","vault"].includes(f.kind.value);
   choices(f.template, items.map(k => [k, f.kind.value==="multiplier"?Object.entries(state.offers[k].effects).map(([n,x])=>n.toUpperCase()+" × "+x/100).join(" / "):state.labels[k]||k]));
+  $("rankChoice").hidden=f.rankConfig.disabled=!["infected","invasion"].includes(f.kind.value);
+  choices(f.rankConfig,[["","按入侵阵营匹配"],...state.invasionCompetitions.map(k=>[k,"第 "+k.replace("invasionEvent","")+" 期"])]);
   const selected=f.kind.value+"/"+f.template.value;
   if ($("tierEditor").dataset.selected===selected)return;
   $("tierEditor").dataset.selected=selected;
@@ -178,9 +180,11 @@ function render() {
   $("activeBoost").replaceChildren(...state.boosts.map(v=>el("p",Object.entries(v.multipliers).map(([k,n])=>k.toUpperCase()+" ×"+n/100).join(" / ")+" · 至 "+date(v.expiresAt),"tag")));
   const list=calendar.events.map(e=>{
     const box=el("div",undefined,"item"), when=e.active?"进行中":(!e.closed&&e.start>state.localTime?"已排期":"已结束");
-    box.append(el("div",(e.publicationId?"全服 · ":"个人 · ")+when+" · "+({boss:"Boss Strike",infected:"感染者入侵",invasion:"入侵遭遇",tag:"原版限时内容",multiplier:"战斗奖励加成"}[e.kind]),"tag"),el("h3",e.name),
+    box.append(el("div",(e.publicationId?"全服 · ":"个人 · ")+when+" · "+({vault:"秘密金库",minigvg:"异步公会战",boss:"Boss Strike",infected:"感染者入侵",invasion:"入侵遭遇",tag:"原版限时内容",multiplier:"战斗奖励加成"}[e.kind]),"tag"),el("h3",e.name),
       el("small",date(e.start)+" — "+date(e.end)));
     if(e.kind==="tag")box.append(el("small",(state.labels[e.template]||e.template)+" · "+e.template));
+    else if(e.kind==="vault")box.append(el("small","10 级起按等级开放奖池"));
+    else if(e.kind==="minigvg")box.append(el("small","跨公会异步对战计分，活动结束后可在游戏内领奖"));
     else if(e.kind==="multiplier")box.append(el("small",Object.entries(state.offers[e.template].effects).map(([k,n])=>k.toUpperCase()+" × "+n/100).join(" / ")));
     else {
       if(!globalCalendar)box.append(el("small","胜利 "+e.wins+" 场 · 积分 "+e.points));

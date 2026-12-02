@@ -58,6 +58,9 @@ class Remote:
 
 
 class Assets(solo.Discovery):
+    def news_items(self):
+        return self.server.news_source.post("/v1/news",{})["articles"]
+
     def do_GET(self):
         path=urlsplit(self.path).path.rstrip("/")
         if path.startswith("/local"):
@@ -119,6 +122,7 @@ class Forward(solo.GameConnection):
 def gateway(remote,http_port=17825,game_port=17453,apply_layout=solo.prepare_layout_aliases):
     with ThreadingHTTPServer((solo.HOST,http_port),Assets) as http,socketserver.ThreadingTCPServer((solo.HOST,game_port),Forward) as tcp:
         http.game_port=tcp.server_address[1]
+        http.news_source=remote
         http.discovery_id=str(uuid.uuid4())
         tcp.daemon_threads=True
         tcp.remote=remote

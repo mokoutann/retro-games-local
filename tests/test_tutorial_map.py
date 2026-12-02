@@ -120,6 +120,9 @@ class TutorialMapTests(unittest.TestCase):
 
     def test_first_home_after_battle_and_barracks_in_same_session(self):
         self.assertEqual(self.home()["land"]["layout"], "LandLayout_1")
+        early = self.call("swapLand",landLayout="LandLayout_3",tutorialLand=False)
+        self.assertFalse(early["success"])
+        self.assertEqual(self.home()["land"]["layout"],"LandLayout_1")
         self.call("startMission", missionId="p01_INTRO_010_OpeningBattleDialog")
         self.call("startMission", missionId=server.OPENING_BATTLE)
         self.assertEqual(self.game.profile["layout"], "LandLayout_1")
